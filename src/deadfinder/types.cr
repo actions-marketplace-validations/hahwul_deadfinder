@@ -76,8 +76,7 @@ module Deadfinder
     # default and only `--fail-on-dead` turns findings into a non-zero exit.
     property fail_on_dead : Bool = false
     # Opt-in: verify that `#fragment` link targets actually exist in the linked
-    # document. Off by default because it needs the response body, which the
-    # status-only link check never reads.
+    # document. Explicit GET checks reuse their response for this pass.
     property check_anchors : Bool = false
     # HTTP method used for *link status checks* only; documents (the scan target
     # page, a sitemap) are always fetched with GET because their body is the
@@ -134,6 +133,13 @@ module Deadfinder
     property status_counts : Hash(String, Int32) = {} of String => Int32
 
     def initialize(@total = 0, @dead = 0, @status_counts = {} of String => Int32)
+    end
+
+    # Each fragment counts separately even though the HTTP response is shared.
+    def record(status : String, count : Int32, *, dead : Bool) : Nil
+      @total += count
+      @dead += count if dead
+      @status_counts[status] = (@status_counts[status]? || 0) + count
     end
   end
 

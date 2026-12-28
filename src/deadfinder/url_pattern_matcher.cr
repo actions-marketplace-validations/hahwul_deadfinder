@@ -1,6 +1,9 @@
 module Deadfinder
   module UrlPatternMatcher
     MAX_PATTERN_LENGTH = 1024
+    # A CLI run needs at most two filters. Keep a small FIFO for callers
+    # that run multiple jobs with different patterns in the same process.
+    private MAX_CACHED_PATTERNS = 64
 
     # Inherits from ArgumentError so existing `rescue ArgumentError`
     # sites in the runner continue to catch bad patterns uniformly.
@@ -10,25 +13,53 @@ module Deadfinder
     @@regex_cache = {} of String => Regex
     @@regex_cache_mutex = Mutex.new
 
+    # `--match` and `--ignore` ask the same question and differ only when it has
+    # no answer: a pattern that got past `validate!` and drives PCRE2 into its
+    # match limit on this one URL. Each then gives the answer that keeps the URL
+    # out of the scan — not matched, or ignored — instead of raising, which
+    # aborted the caller's loop and left every later link on the page
+    # unfiltered. The block is handed the reason, so the caller can report it
+    # once per target rather than once per URL.
+    def self.match?(url : String, pattern : String, &) : Bool
+      matches?(url, pattern, compile(pattern)) { |reason| yield reason; false }
+    end
+
+    def self.ignore?(url : String, pattern : String, &) : Bool
+      matches?(url, pattern, compile(pattern)) { |reason| yield reason; true }
+    end
+
     def self.match?(url : String, pattern : String) : Bool
-      matches?(url, pattern)
+      match?(url, pattern) { }
     end
 
     def self.ignore?(url : String, pattern : String) : Bool
-      matches?(url, pattern)
+      ignore?(url, pattern) { }
     end
 
-    private def self.matches?(url : String, pattern : String) : Bool
+    # Validation and the cache lock are per pattern, not per URL. Both
+    # filters exclude a URL when the regex engine gives up on it.
+    def self.filter!(links : Hash(String, Array(String)), pattern : String, *, ignore : Bool, &)
       regex = compile(pattern)
+      links.each_value do |urls|
+        urls.select! do |url|
+          matched = matches?(url, pattern, regex) do |reason|
+            yield reason
+            ignore
+          end
+          matched != ignore
+        end
+      end
+    end
+
+    # Yields the reason when PCRE2 gives up on `url`; the block's value is then
+    # the answer.
+    private def self.matches?(url : String, pattern : String, regex : Regex, & : String -> Bool) : Bool
       begin
         regex.matches?(url)
       rescue ex : Regex::Error
-        # PCRE2 enforces an internal match limit and raises Regex::Error (which
-        # is NOT an ArgumentError) when a guard-bypassing pattern backtracks
-        # catastrophically at match time. Re-raise as UnsafePatternError so the
-        # runner's `rescue ArgumentError` handles it gracefully instead of
-        # aborting the entire target scan.
-        raise UnsafePatternError.new("Pattern caused excessive backtracking while matching: #{pattern.inspect} (#{ex.message})")
+        # PCRE2 enforces an internal match limit and raises Regex::Error when a
+        # guard-bypassing pattern backtracks catastrophically at match time.
+        yield "Pattern caused excessive backtracking while matching: #{pattern.inspect} (#{ex.message})"
       end
     end
 
@@ -50,10 +81,21 @@ module Deadfinder
       if pattern.size > MAX_PATTERN_LENGTH
         raise UnsafePatternError.new("Pattern exceeds #{MAX_PATTERN_LENGTH} characters (got #{pattern.size})")
       end
-      reject_catastrophic_backtracking!(pattern)
-
       @@regex_cache_mutex.synchronize do
-        @@regex_cache[pattern] ||= Regex.new(pattern)
+        if regex = @@regex_cache[pattern]?
+          return regex
+        end
+      end
+
+      reject_catastrophic_backtracking!(pattern)
+      compiled = Regex.new(pattern)
+      @@regex_cache_mutex.synchronize do
+        # Another caller may have compiled the same pattern in parallel.
+        if existing = @@regex_cache[pattern]?
+          return existing
+        end
+        @@regex_cache.shift if @@regex_cache.size >= MAX_CACHED_PATTERNS
+        @@regex_cache[pattern] = compiled
       end
     end
 

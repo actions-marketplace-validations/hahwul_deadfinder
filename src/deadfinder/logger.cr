@@ -9,6 +9,7 @@ module Deadfinder
     # on STDOUT, so the logs have to move aside or they interleave with (and
     # corrupt) the JSON/YAML/… a consumer is piping into `jq`.
     @@sink : IO = STDOUT
+    @@disconnected = false
     @@mutex = Mutex.new
 
     # Per-target output buffers. Each target prints a coherent block
@@ -35,7 +36,10 @@ module Deadfinder
     end
 
     def self.sink=(io : IO)
-      @@mutex.synchronize { @@sink = io }
+      @@mutex.synchronize do
+        @@disconnected = false unless @@sink.same?(io)
+        @@sink = io
+      end
     end
 
     def self.reset_sink
@@ -44,13 +48,13 @@ module Deadfinder
 
     def self.log(prefix : String, text : String, color : Symbol)
       return if silent?
-      print_line("#{prefix.colorize(color)}#{text}\n")
+      print_line { |io| io << prefix.colorize(color) << text << '\n' }
     end
 
     def self.sub_log(prefix : String, is_end : Bool, text : String, color : Symbol)
       return if silent?
       indent = is_end ? "  \u2514\u2500\u2500 " : "  \u251C\u2500\u2500 "
-      print_line("#{indent.colorize(color)}#{prefix.colorize(color)}#{text}\n")
+      print_line { |io| io << indent.colorize(color) << prefix.colorize(color) << text << '\n' }
     end
 
     # Centralized writer. A closed/broken output stream (e.g. STDOUT piped to a
@@ -58,17 +62,14 @@ module Deadfinder
     # logging can never crash a scan or leave the worker accounting unbalanced.
     # `@@sink` is read directly rather than through `sink` because the mutex is
     # already held here and Crystal's Mutex is not reentrant.
-    private def self.print_line(line : String)
+    private def self.print_line(&)
       @@mutex.synchronize do
         # The `empty?` check keeps the common single-target path from hashing a
         # Fiber for every link checked.
         if !@@buffers.empty? && (buffer = @@buffers[Fiber.current]?)
-          buffer << line
+          yield buffer
         else
-          begin
-            @@sink.print line
-          rescue IO::Error
-          end
+          write_sink { |io| io.print String.build { |line| yield line } }
         end
       end
     end
@@ -79,11 +80,9 @@ module Deadfinder
     # output.
     def self.buffered(&)
       buffer = IO::Memory.new
-      bind_buffer(buffer)
       begin
-        yield
+        with_buffer(buffer) { yield }
       ensure
-        unbind_buffer
         flush_buffer(buffer)
       end
     end
@@ -100,31 +99,41 @@ module Deadfinder
     # parent was not buffering (single-target run), so this is a pass-through.
     def self.with_buffer(buffer : IO::Memory?, &)
       return yield if buffer.nil?
-      bind_buffer(buffer)
+      previous = @@mutex.synchronize do
+        parent = @@buffers[Fiber.current]?
+        @@buffers[Fiber.current] = buffer
+        parent
+      end
       begin
         yield
       ensure
-        unbind_buffer
+        @@mutex.synchronize do
+          if previous
+            @@buffers[Fiber.current] = previous
+          else
+            @@buffers.delete(Fiber.current)
+          end
+        end
       end
-    end
-
-    private def self.bind_buffer(buffer : IO::Memory) : Nil
-      @@mutex.synchronize { @@buffers[Fiber.current] = buffer }
-    end
-
-    private def self.unbind_buffer : Nil
-      @@mutex.synchronize { @@buffers.delete(Fiber.current) }
     end
 
     private def self.flush_buffer(buffer : IO::Memory) : Nil
-      block = buffer.to_s
+      block = buffer.to_slice
       return if block.empty?
-      @@mutex.synchronize do
-        begin
-          @@sink.print block
-        rescue IO::Error
-        end
-      end
+      @@mutex.synchronize { write_sink { |io| io.write_string(block) } }
+    end
+
+    # Called under the logger lock. A pipe whose reader has gone away
+    # cannot recover. Other I/O errors may be temporary.
+    private def self.write_sink(&)
+      return if @@disconnected
+      yield @@sink
+    rescue ex : IO::Error
+      @@disconnected = @@sink.closed? || ex.os_error == Errno::EPIPE
+    end
+
+    def self.debug(& : -> String)
+      debug(yield) if debug? && !silent?
     end
 
     def self.debug(text : String)

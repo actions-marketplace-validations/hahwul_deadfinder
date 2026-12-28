@@ -4,6 +4,21 @@ describe Deadfinder::Runner do
   before_each { WebMock.reset }
 
   describe "#run" do
+    it "deduplicates absolute and relative aliases in either fragment order" do
+      target = "https://order.test"
+      html = %(<a href="/a#x"></a><a href="/a"></a><img src="#{target}/a"><img src="#{target}/a#x">)
+      html += %(<a href="/b"></a><a href="/b#y"></a><img src="#{target}/b"><img src="#{target}/b#y">)
+      WebMock.stub(:get, target).to_return(body: html)
+      args = make_runner_args
+      options = default_test_options
+      options.concurrency = 1
+      options.coverage = true
+      %w(a b).each { |path| args[:status_cache]["#{target}/#{path}"] = 404 }
+      Deadfinder::Runner.new.run(target, options, **args)
+      args[:output][target].should eq ["/a#x", "/a", "/b", "/b#y"].map { |path| target + path }
+      args[:coverage_data][target].total.should eq 4
+    end
+
     it "finds broken links (404)" do
       target = "http://example.com"
       html = <<-HTML
@@ -167,6 +182,51 @@ describe Deadfinder::Runner do
 
       # Should not raise
       runner.run(target, options, **args)
+    end
+
+    it "keeps filtering the page when one URL drives the pattern into PCRE2's match limit" do
+      # `(\w|\d)+$` passes the up-front validation, then gives up on a long
+      # digit run. That used to abort the filter mid-page: `--ignore` requested
+      # every link it was told to skip, and `--match` widened to the whole page.
+      target = "http://limit.test/page"
+      pattern = "/private/(\\w|\\d)+$"
+      html = <<-HTML
+        <html><body>
+          <a href="/private/logout">logout</a>
+          <a href="/private/#{"1234567890" * 4}.x">poison</a>
+          <a href="/private/#{"1234567890" * 4}.y">poison</a>
+          <a href="/private/delete">delete</a>
+          <a href="/public/ok">ok</a>
+          <img src="/private/tracking">
+        </body></html>
+      HTML
+      requested = [] of String
+      WebMock.stub(:get, target).to_return(body: html)
+      WebMock.stub(:any, /limit\.test\/(private|public)\//).to_return do |request|
+        requested << request.path
+        HTTP::Client::Response.new(200)
+      end
+
+      log = IO::Memory.new
+      options = default_test_options
+      options.silent = false
+      options.ignore = pattern
+      was_silent = Deadfinder::Logger.silent?
+      Deadfinder::Logger.silent = false
+      begin
+        Deadfinder::Logger.with_buffer(log) { Deadfinder::Runner.new.run(target, options, **make_runner_args) }
+      ensure
+        Deadfinder::Logger.silent = was_silent
+      end
+      requested.should eq ["/public/ok"]
+      # Reported once for the page, not once per poisoned link.
+      log.to_s.scan("Ignore pattern").size.should eq 1
+
+      requested.clear
+      options = default_test_options
+      options.match = pattern
+      Deadfinder::Runner.new.run(target, options, **make_runner_args)
+      requested.sort.should eq ["/private/delete", "/private/logout", "/private/tracking"]
     end
 
     it "handles target fetch failure gracefully" do
@@ -453,10 +513,57 @@ describe Deadfinder::Runner do
       called.should be_false
     end
 
+    it "processes a single-worker queue in the caller with its log buffer" do
+      parent = Fiber.current
+      buffer = IO::Memory.new
+      seen = [] of Tuple(Fiber, IO::Memory?)
+      Deadfinder::Logger.with_buffer(buffer) do
+        Deadfinder.each_concurrently([1, 2], 1) do |_|
+          seen << {Fiber.current, Deadfinder::Logger.current_buffer}
+        end
+      end
+      seen.should eq([{parent, buffer}, {parent, buffer}])
+    end
+
+    it "fills the worker budget for blocking jobs and inherits the caller buffer" do
+      buffer = IO::Memory.new
+      ready = Channel(IO::Memory?).new(4)
+      release = Channel(Nil).new(4)
+      done = Channel(Nil).new
+      spawn do
+        Deadfinder::Logger.with_buffer(buffer) do
+          Deadfinder.each_concurrently((1..4).to_a, 4) do |_|
+            ready.send(Deadfinder::Logger.current_buffer)
+            release.receive
+          end
+        end
+        done.send(nil)
+      end
+      4.times do
+        select
+        when current = ready.receive
+          current.should be buffer
+        when timeout(2.seconds)
+          fail "worker did not start"
+        end
+      end
+      4.times { release.send(nil) }
+      done.receive
+    end
+
     it "walks a Hash as key/value pairs" do
       seen = [] of String
       Deadfinder.each_concurrently({"a" => 1, "b" => 2}, 2) { |(k, v)| seen << "#{k}#{v}" }
       seen.sort.should eq ["a1", "b2"]
+    end
+
+    it "finishes the queue when every worker hits an exception" do
+      completed = [] of Int32
+      Deadfinder.each_concurrently((1..100).to_a, 2) do |item|
+        raise "bad item" if item <= 2
+        completed << item
+      end
+      completed.sort.should eq((3..100).to_a)
     end
 
     it "still returns when the block raises" do
@@ -720,6 +827,60 @@ describe Deadfinder::Runner do
       args[:output]["http://rel.test/old"].should eq ["http://rel.test/new/sibling"]
     end
 
+    it "records a target stuck in a redirect loop as dead instead of as an empty page" do
+      reset_deadfinder_state
+      requests = 0
+      WebMock.stub(:get, "http://stuck.test/loop").to_return do
+        requests += 1
+        HTTP::Client::Response.new(302, body: "", headers: HTTP::Headers{"Location" => "/loop"})
+      end
+
+      # Retries on: a loop is a property of the site and must not be retried.
+      options = default_test_options
+      options.retries = 2
+      Deadfinder::Runner.new.run("http://stuck.test/loop", options, **make_runner_args)
+
+      Deadfinder.dead_targets.should eq({"http://stuck.test/loop" => "error"})
+      requests.should eq 1
+    end
+
+    it "records a target that outruns the redirect hop limit as dead" do
+      reset_deadfinder_state
+      requests = 0
+      WebMock.stub(:get, /^http:\/\/hops\.test\//).to_return do
+        requests += 1
+        HTTP::Client::Response.new(302, body: "", headers: HTTP::Headers{"Location" => "/hop/#{requests}"})
+      end
+
+      Deadfinder::Runner.new.run("http://hops.test/hop/0", default_test_options, **make_runner_args)
+
+      Deadfinder.dead_targets.should eq({"http://hops.test/hop/0" => "error"})
+      requests.should eq Deadfinder::HttpClient::MAX_REDIRECTS + 1
+    end
+
+    it "records a sitemap stuck in a redirect loop as dead" do
+      reset_deadfinder_state
+      WebMock.stub(:get, "http://stuck.test/sitemap.xml")
+        .to_return(status: 301, headers: {"Location" => "/sitemap.xml"})
+
+      Deadfinder.run_sitemap("http://stuck.test/sitemap.xml", default_test_options)
+
+      Deadfinder.dead_targets.should eq({"http://stuck.test/sitemap.xml" => "error"})
+    end
+
+    it "keeps a 3xx that is a legitimate final answer out of the dead targets" do
+      reset_deadfinder_state
+      WebMock.stub(:get, "http://final.test/choices").to_return(status: 300, body: "")
+      WebMock.stub(:get, "http://final.test/ftp")
+        .to_return(status: 302, headers: {"Location" => "ftp://final.test/file"})
+
+      options = default_test_options
+      Deadfinder::Runner.new.run("http://final.test/choices", options, **make_runner_args)
+      Deadfinder::Runner.new.run("http://final.test/ftp", options, **make_runner_args)
+
+      Deadfinder.dead_targets.should be_empty
+    end
+
     it "still reports link redirects verbatim without following them" do
       followed = false
       WebMock.stub(:get, "http://link.test/")
@@ -764,8 +925,8 @@ describe Deadfinder::Runner do
       args[:output]["http://relbase.test/a/index.html"].should eq ["http://relbase.test/docs/guide"]
     end
 
-    it "ignores an empty <base href> and falls back to the page URL" do
-      html = %(<html><head><base href=""></head><body><a href="guide">g</a></body></html>)
+    it "uses the page URL when the first <base href> is empty" do
+      html = %(<html><head><base href=""><base href="/other/"></head><body><a href="guide">g</a></body></html>)
       WebMock.stub(:get, "http://emptybase.test/a/index.html").to_return(body: html)
       WebMock.stub(:get, "http://emptybase.test/a/guide").to_return(status: 404)
 
@@ -777,6 +938,22 @@ describe Deadfinder::Runner do
   end
 
   describe "#run fragment handling" do
+    it "counts every fragment of a failed request under one error status" do
+      request = "https://offline.test/doc"
+      urls = Array.new(500) { |i| "#{request}#part-#{i}" }
+      args = make_runner_args
+      args[:status_cache][request] = Deadfinder::Runner::ERROR_STATUS
+      options = default_test_options
+      options.coverage = true
+      target = "https://example.test"
+      Deadfinder::Runner.new.check_request(request, urls, target, options, **args)
+      args[:output][target].should eq urls
+      coverage = args[:coverage_data][target]
+      coverage.total.should eq 500
+      coverage.dead.should eq 500
+      coverage.status_counts.should eq({"error" => 500})
+    end
+
     it "requests a URL once for links that differ only by fragment" do
       requests = 0
       html = %(<html><body>
@@ -800,7 +977,10 @@ describe Deadfinder::Runner do
         "http://frag.test/guide#install",
         "http://frag.test/guide#usage",
       ]
-      args[:coverage_data]["http://frag.test/index.html"].total.should eq 2
+      coverage = args[:coverage_data]["http://frag.test/index.html"]
+      coverage.total.should eq 2
+      coverage.dead.should eq 2
+      coverage.status_counts.should eq({"404" => 2})
     end
   end
 
@@ -889,6 +1069,34 @@ describe Deadfinder::RequestPermits do
     inflight.should eq 0
   end
 
+  it "hands permits to waiters after failing jobs under contention" do
+    permits = Deadfinder::RequestPermits.new(2)
+    active = 0
+    peak = 0
+    completed = 0
+    Deadfinder.each_concurrently((1..200).to_a, 20) do |i|
+      begin
+        permits.acquire do
+          active += 1
+          peak = Math.max(peak, active)
+          Fiber.yield
+          active -= 1
+          raise "retry" if i.even?
+          completed += 1
+        end
+      rescue
+      end
+    end
+    peak.should eq 2
+    completed.should eq 100
+    permits.acquire { permits.acquire { 42 } }.should eq 42
+  end
+
+  it "uses a large configured limit without reserving one slot per permit" do
+    permits = Deadfinder::RequestPermits.new(Int32::MAX)
+    permits.acquire { permits.acquire { 42 } }.should eq 42
+  end
+
   it "clamps a non-positive size to one" do
     Deadfinder::RequestPermits.new(0).size.should eq 1
     Deadfinder::RequestPermits.new(-5).size.should eq 1
@@ -906,6 +1114,8 @@ describe Deadfinder::RequestPermits do
     pool.size.should eq 7
     Deadfinder::Runner.permits(7).should be pool
     Deadfinder::Runner.permits(9).should_not be pool
+    minimum_pool = Deadfinder::Runner.permits(1)
+    Deadfinder::Runner.permits(0).should be minimum_pool
   end
 end
 
@@ -1027,6 +1237,17 @@ describe Deadfinder::Runner do
       ]
     end
 
+    it "keeps UTF-8 and embedded commas across parenthesized descriptors" do
+      target = "http://images.test/"
+      html = %(<img srcset="/한,글.png calc(1,2), /雪.png,, /end.png 2x">)
+      WebMock.stub(:get, target).to_return(body: html)
+      args = make_runner_args
+      expected = %w(한,글.png 雪.png end.png).map { |name| target + name }
+      expected.each { |url| args[:status_cache][url] = 404 }
+      Deadfinder::Runner.new.run(target, default_test_options, **args)
+      args[:output][target].sort.should eq expected.sort
+    end
+
     it "ignores an empty or whitespace-only srcset" do
       target = "http://empty.test/"
       html = %(<html><body><img srcset="   ,  , "><img src="/real.png"></body></html>)
@@ -1044,6 +1265,21 @@ describe Deadfinder::Runner do
   describe "#run anchor checking" do
     doc = %(<html><body><h1 id="install">i</h1><a name="legacy"></a><div id="\u{d55c}\u{ae00}"></div></body></html>)
 
+    # The per-document id cache is run-wide; an example must not inherit it.
+    before_each { Deadfinder::Runner.reset_shared_state }
+
+    it "recognizes both ID and name on anchors and ignores other names" do
+      target = "https://both.test/page"
+      html = %(<a id="a" name="b"></a><div id="c" name="d"></div>)
+      html += %(<a href="#a"></a><a href="#b"></a><a href="#c"></a><a href="#d"></a>)
+      WebMock.stub(:get, target).to_return(body: html)
+      args = make_runner_args
+      options = default_test_options
+      options.check_anchors = true
+      Deadfinder::Runner.new.run(target, options, **args)
+      args[:output][target].should eq ["#{target}#d"]
+    end
+
     it "does not check fragments unless --check-anchors is given" do
       WebMock.stub(:get, "http://anchor.test/")
         .to_return(body: %(<html><body><a href="/guide#nope">n</a></body></html>))
@@ -1054,6 +1290,33 @@ describe Deadfinder::Runner do
       Deadfinder::Runner.new.run("http://anchor.test/", default_test_options, **args)
 
       (args[:output]["http://anchor.test/"]? || [] of String).should be_empty
+    end
+
+    it "deduplicates explicit and fragment-only aliases before counting missing IDs" do
+      target = "https://aliases.test/page"
+      html = %(<a href="#x">one</a><a href="/page#x">two</a><a href="#%79">three</a><div id="y"></div>)
+      page = WebMock.stub(:get, target).to_return(body: html)
+      args = make_runner_args
+      options = default_test_options
+      options.check_anchors = options.coverage = true
+      Deadfinder::Runner.new.run(target, options, **args)
+      page.calls.should eq 1
+      args[:output][target].should eq ["#{target}#x"]
+      coverage = args[:coverage_data][target]
+      coverage.status_counts.should eq({"200" => 2})
+      coverage.dead.should eq 1
+    end
+
+    it "splits UTF-8 paths, IDs and text directives without changing the request key" do
+      target = "http://utf8.test/"
+      WebMock.stub(:get, target).to_return(body: %(<a href="/文#한글:~:text=文">ok</a><a href="/文#없는">missing</a>))
+      WebMock.stub(:get, "http://utf8.test/%E6%96%87").to_return(body: %(<p id="한글">ok</p>), headers: {"Content-Type" => "text/html"})
+      options = default_test_options
+      options.check_anchors = true
+      args = make_runner_args
+      Deadfinder::Runner.new.run(target, options, **args)
+      args[:status_cache].should eq({"http://utf8.test/文" => 200})
+      args[:output][target].should eq ["http://utf8.test/文#없는"]
     end
 
     it "reports a fragment with no matching id as dead" do
@@ -1088,10 +1351,12 @@ describe Deadfinder::Runner do
       (args[:output]["http://ok-anchor.test/"]? || [] of String).should be_empty
     end
 
-    it "treats #top and an empty fragment as valid by definition" do
+    it "treats #top, encoded #top and an empty fragment as valid by definition" do
       html = %(<html><body>
+        <a href="#%74op">same-page encoded top</a>
         <a href="/guide#top">t</a>
         <a href="/guide#TOP">T</a>
+        <a href="/guide#T%4FP">encoded top</a>
         <a href="/guide#">e</a>
       </body></html>)
       WebMock.stub(:get, "http://top.test/").to_return(body: html)
@@ -1104,6 +1369,85 @@ describe Deadfinder::Runner do
       Deadfinder::Runner.new.run("http://top.test/", options, **args)
 
       (args[:output]["http://top.test/"]? || [] of String).should be_empty
+    end
+
+    it "leaves hash-route fragments alone" do
+      html = %(<html><body>
+        <a href="#/quickstart">docsify route</a>
+        <a href="#!/home">hashbang route</a>
+        <a href="/guide#/usage">route on another page</a>
+        <a href="/guide#%2Fencoded">encoded route</a>
+      </body></html>)
+      WebMock.stub(:get, "http://route.test/").to_return(body: html)
+      WebMock.stub(:get, "http://route.test/guide")
+        .to_return(status: 200, body: doc, headers: {"Content-Type" => "text/html"})
+
+      options = default_test_options
+      options.check_anchors = true
+      args = make_runner_args
+      Deadfinder::Runner.new.run("http://route.test/", options, **args)
+
+      (args[:output]["http://route.test/"]? || [] of String).should be_empty
+    end
+
+    it "verifies only the id in front of a text-fragment directive" do
+      html = %(<html><body>
+        <a href="/guide#:~:text=hello">directive only</a>
+        <a href="/guide#install:~:text=hello">id + directive</a>
+        <a href="/guide#top:~:text=hello">top + directive</a>
+        <a href="/guide#nope:~:text=hello">missing id + directive</a>
+      </body></html>)
+      WebMock.stub(:get, "http://textfrag.test/").to_return(body: html)
+      WebMock.stub(:get, "http://textfrag.test/guide")
+        .to_return(status: 200, body: doc, headers: {"Content-Type" => "text/html"})
+
+      options = default_test_options
+      options.check_anchors = true
+      args = make_runner_args
+      Deadfinder::Runner.new.run("http://textfrag.test/", options, **args)
+
+      args[:output]["http://textfrag.test/"].should eq ["http://textfrag.test/guide#nope:~:text=hello"]
+    end
+
+    it "uses the final explicit GET for fragment checks across targets" do
+      attempts = 0
+      url = "http://captured.test/doc"
+      WebMock.stub(:get, url).to_return do
+        attempts += 1
+        if attempts == 1
+          HTTP::Client::Response.new(503, body: "busy")
+        else
+          HTTP::Client::Response.new(200, body: doc, headers: HTTP::Headers{"Content-Type" => "text/html"})
+        end
+      end
+      options = default_test_options
+      options.retries = 1
+      options.check_anchors = options.coverage = true
+      options.http_method = "get"
+      args = make_runner_args
+      %w(a b).each do |path|
+        target = "http://captured.test/#{path}"
+        WebMock.stub(:get, target).to_return(body: %(<a href="/doc#install"></a><a href="/doc#absent"></a>))
+        Deadfinder::Runner.new.run(target, options, **args)
+        args[:output][target].should eq [url + "#absent"]
+        args[:coverage_data][target].status_counts.should eq({"200" => 2})
+      end
+      attempts.should eq 2
+    end
+
+    it "distinguishes markup-free HTML from an opaque document in GET mode" do
+      target = "http://plain.test/"
+      WebMock.stub(:get, target).to_return(body: %(<a href="/html#id"></a><a href="/data#id"></a>))
+      html = WebMock.stub(:get, target + "html").to_return(body: "plain", headers: {"Content-Type" => "text/html"})
+      data = WebMock.stub(:get, target + "data").to_return(body: "plain", headers: {"Content-Type" => "text/plain"})
+      options = default_test_options
+      options.check_anchors = true
+      options.http_method = "get"
+      args = make_runner_args
+      Deadfinder::Runner.new.run(target, options, **args)
+      html.calls.should eq 1
+      data.calls.should eq 1
+      args[:output][target].should eq [target + "html#id"]
     end
 
     it "opens the linked document once no matter how many fragments point at it" do
@@ -1131,6 +1475,207 @@ describe Deadfinder::Runner do
         "http://once.test/guide#nope1",
         "http://once.test/guide#nope2",
       ]
+    end
+
+    same_page = %(<html><body>
+      <h1 id="install">i</h1><a name="legacy"></a>
+      <a href="#install">present</a>
+      <a href="#legacy">present, legacy name</a>
+      <a href="#nope">missing</a>
+      <a href="#nope">missing, linked twice</a>
+      <a href="#">empty</a>
+      <a href="#top">top</a>
+      <a href="#TOP">TOP</a>
+      <a href="#:~:text=hello">directive only</a>
+      <a href="/other">o</a>
+    </body></html>)
+
+    it "verifies same-page fragments against the page itself, without another request" do
+      page = WebMock.stub(:get, "http://self.test/page").to_return(body: same_page)
+      WebMock.stub(:get, "http://self.test/other").to_return(status: 404)
+
+      options = default_test_options
+      options.check_anchors = true
+      options.coverage = true
+      args = make_runner_args
+      Deadfinder::Runner.new.run("http://self.test/page", options, **args)
+
+      page.calls.should eq 1
+      args[:output]["http://self.test/page"].sort.should eq [
+        "http://self.test/other",
+        "http://self.test/page#nope",
+      ]
+
+      # /other plus the three distinct verifiable fragments; `#`, `#top` and a
+      # bare directive stay out of the count as they always have.
+      cov = args[:coverage_data]["http://self.test/page"]
+      cov.total.should eq 4
+      cov.status_counts.should eq({"404" => 1, "200" => 3})
+      cov.status_counts.values.sum.should eq cov.total
+      cov.dead.should eq args[:output]["http://self.test/page"].size
+    end
+
+    it "treats #x and /#x on a slashless target as one link" do
+      html = %(<html><body><div id="x"></div>
+        <a href="#x">x</a><a href="/#x">x again</a>
+        <a href="#y">y</a><a href="/#y">y again</a>
+      </body></html>)
+      # WebMock serves `http://slashless.test` and `.../` from this one stub.
+      page = WebMock.stub(:get, "http://slashless.test/")
+        .to_return(status: 200, body: html, headers: {"Content-Type" => "text/html"})
+
+      options = default_test_options
+      options.check_anchors = true
+      args = make_runner_args
+      Deadfinder::Runner.new.run("http://slashless.test", options, **args)
+
+      page.calls.should eq 1
+      args[:output]["http://slashless.test"].should eq ["http://slashless.test/#y"]
+    end
+
+    it "checks absolute same-page fragments against the final redirected document" do
+      start = "http://self-redirect.test/start"
+      final = "http://self-redirect.test/page?tab=1"
+      html = %(<base href="/elsewhere"><h1 id="here">present</h1>
+        <a href="#{final}#here">here</a><a href="#{final}#missing">missing</a>)
+      WebMock.stub(:get, start).to_return(status: 302, headers: {"Location" => final})
+      page = WebMock.stub(:get, final).to_return(body: html)
+      options = default_test_options
+      options.check_anchors = true
+      args = make_runner_args
+
+      Deadfinder::Runner.new.run(start, options, **args)
+
+      page.calls.should eq 1
+      args[:output][start].should eq ["#{final}#missing"]
+    end
+
+    it "uses the MIME type rather than looking for html in a content-type parameter" do
+      target = "http://anchor-type.test/"
+      WebMock.stub(:get, target).to_return(body: %(<a href="/plain#section">plain</a><a href="/html#section">html</a>))
+      WebMock.stub(:get, "#{target}plain").to_return(body: "plain text", headers: {"Content-Type" => "text/plain; name=example.html"})
+      WebMock.stub(:get, "#{target}html").to_return(body: "<p>plain text</p>", headers: {"Content-Type" => "Text/HTML; charset=utf-8"})
+      options = default_test_options
+      options.check_anchors = true
+      args = make_runner_args
+
+      Deadfinder::Runner.new.run(target, options, **args)
+
+      args[:output][target].should eq ["#{target}html#section"]
+    end
+
+    it "resolves a fragment-only link against <base href> when it names another document" do
+      html = %(<html><head><base href="http://based.test/guide"></head><body>
+        <h1 id="here">only on this page</h1>
+        <a href="#install">in the base document</a>
+        <a href="#here">not in the base document</a>
+      </body></html>)
+      page = WebMock.stub(:get, "http://based.test/page").to_return(body: html)
+      WebMock.stub(:get, "http://based.test/guide")
+        .to_return(status: 200, body: doc, headers: {"Content-Type" => "text/html"})
+
+      options = default_test_options
+      options.check_anchors = true
+      args = make_runner_args
+      Deadfinder::Runner.new.run("http://based.test/page", options, **args)
+
+      page.calls.should eq 1
+      args[:output]["http://based.test/page"].should eq ["http://based.test/guide#here"]
+    end
+
+    it "still drops fragment-only links without --check-anchors" do
+      page = WebMock.stub(:get, "http://noflag.test/page").to_return(body: same_page)
+      other = WebMock.stub(:get, "http://noflag.test/other").to_return(status: 404)
+
+      options = default_test_options
+      options.coverage = true
+      args = make_runner_args
+      Deadfinder::Runner.new.run("http://noflag.test/page", options, **args)
+
+      page.calls.should eq 1
+      other.calls.should eq 1
+      args[:output]["http://noflag.test/page"].should eq ["http://noflag.test/other"]
+      cov = args[:coverage_data]["http://noflag.test/page"]
+      cov.total.should eq 1
+      cov.dead.should eq 1
+      cov.status_counts.should eq({"404" => 1})
+    end
+
+    it "reads a document that several targets link to only once per run" do
+      link = %(<a href="http://shared-doc.test/guide#nope">n</a>)
+      targets = ["http://t1.test/", "http://t2.test/", "http://t3.test/"]
+      targets.each { |t| WebMock.stub(:get, t).to_return(body: "<html><body>#{link}</body></html>") }
+      # Sleeping yields mid-request: the window in which a second target used
+      # to start its own read of the same document.
+      shared = WebMock.stub(:get, "http://shared-doc.test/guide").to_return do
+        sleep 20.milliseconds
+        HTTP::Client::Response.new(200, body: doc, headers: HTTP::Headers{"Content-Type" => "text/html"})
+      end
+
+      options = default_test_options
+      options.check_anchors = true
+      args = make_runner_args
+      runner = Deadfinder::Runner.new
+
+      done = Channel(Nil).new
+      targets.first(2).each do |target|
+        spawn do
+          runner.run(target, options, **args)
+          done.send(nil)
+        end
+      end
+      2.times { done.receive }
+      # And a target that arrives after the fact reuses the result as well.
+      runner.run(targets.last, options, **args)
+
+      # One status check for the link pass plus one body read for the anchor
+      # pass, for the whole run — not one body read per target.
+      shared.calls.should eq 2
+      targets.each { |t| args[:output][t].should eq ["http://shared-doc.test/guide#nope"] }
+    end
+
+    it "remembers a document that cannot answer instead of re-reading it per target" do
+      link = %(<a href="http://shared-pdf.test/manual.pdf#page=3">p</a>)
+      targets = ["http://p1.test/", "http://p2.test/"]
+      targets.each { |t| WebMock.stub(:get, t).to_return(body: "<html><body>#{link}</body></html>") }
+      pdf = WebMock.stub(:get, "http://shared-pdf.test/manual.pdf")
+        .to_return(status: 200, body: "%PDF-1.4", headers: {"Content-Type" => "application/pdf"})
+
+      options = default_test_options
+      options.check_anchors = true
+      args = make_runner_args
+      runner = Deadfinder::Runner.new
+      targets.each { |t| runner.run(t, options, **args) }
+
+      pdf.calls.should eq 2
+      args[:output].values.flatten.should be_empty
+    end
+
+    it "re-reads a document whose body read failed transiently instead of caching the failure" do
+      link = %(<a href="http://flaky-doc.test/guide#nope">n</a>)
+      targets = ["http://f1.test/", "http://f2.test/"]
+      targets.each { |t| WebMock.stub(:get, t).to_return(body: "<html><body>#{link}</body></html>") }
+      # Call 1 is the (run-wide cached) status check, call 2 the first body
+      # read: only that one is unlucky.
+      calls = 0
+      flaky = WebMock.stub(:get, "http://flaky-doc.test/guide").to_return do
+        calls += 1
+        if calls == 2
+          HTTP::Client::Response.new(503, body: "busy")
+        else
+          HTTP::Client::Response.new(200, body: doc, headers: HTTP::Headers{"Content-Type" => "text/html"})
+        end
+      end
+
+      options = default_test_options
+      options.check_anchors = true
+      args = make_runner_args
+      runner = Deadfinder::Runner.new
+      targets.each { |t| runner.run(t, options, **args) }
+
+      flaky.calls.should eq 3
+      (args[:output]["http://f1.test/"]? || [] of String).should be_empty
+      args[:output]["http://f2.test/"].should eq ["http://flaky-doc.test/guide#nope"]
     end
 
     it "leaves a fragment on a non-HTML document alone" do

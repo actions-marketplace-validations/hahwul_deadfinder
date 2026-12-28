@@ -27,6 +27,13 @@ describe "Deadfinder.generate_url" do
     Deadfinder.generate_url("relative/path", base_url).should eq "http://example.com/base/relative/path"
   end
 
+  it "reuses a parsed base without mutating its port, path or query" do
+    base = URI.parse("https://example.com:8181/docs/index?q=1")
+    Deadfinder.generate_url("../help", base).should eq "https://example.com:8181/help"
+    Deadfinder.generate_url("?next", base).should eq "https://example.com:8181/docs/index?next"
+    base.to_s.should eq "https://example.com:8181/docs/index?q=1"
+  end
+
   it "returns nil if base_url is invalid" do
     Deadfinder.generate_url("relative/path", "://invalid").should be_nil
   end
@@ -172,5 +179,13 @@ describe "Deadfinder.http_target_error" do
   it "rejects an http URL with no host" do
     reason = Deadfinder.http_target_error("http:///a")
     reason.not_nil!.should contain "missing host"
+  end
+end
+
+describe "Deadfinder.http_target?" do
+  it "agrees with diagnostic validation for bulk input" do
+    ["example.test", " HTTP://Example.test ", "hTTps://example.test/a", "https:///x", "file:///tmp", "http:relative", "hosts.test", ""].each do |url|
+      Deadfinder.http_target?(url).should eq Deadfinder.http_target_error(url).nil?
+    end
   end
 end

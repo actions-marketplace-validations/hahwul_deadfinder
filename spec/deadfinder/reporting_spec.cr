@@ -1,3 +1,4 @@
+require "file_utils"
 require "../spec_helper"
 
 # Covers the CI-facing half of the reporting surface: the `--fail-on-dead`
@@ -7,6 +8,47 @@ describe "reporting" do
   before_each do
     WebMock.reset
     reset_deadfinder_state
+  end
+
+  it "preserves the report and returns an error when the chart resolves to the same file" do
+    options = default_test_options
+    options.coverage = true
+    path = File.tempname("deadfinder-report", ".json")
+    options.output = path
+    options.visualize = File.join(File.dirname(path), ".", File.basename(path))
+    Deadfinder.record_dead_target("http://missing.test/", 404, options)
+
+    Deadfinder.gen_output(options)
+
+    JSON.parse(File.read(path))["dead_targets"]["http://missing.test/"].should eq "404"
+    Deadfinder::CLI.exit_code(options).should eq 1
+  ensure
+    File.delete?(path) if path
+  end
+
+  it "renders the same chart with standalone, SARIF and full coverage output" do
+    target = "https://example.test"
+    counts = {"200" => 5, "404" => 1}
+    Deadfinder.coverage_data[target] = Deadfinder::TargetCoverage.new(6, 1, counts)
+    Deadfinder.dead_targets[target] = "404"
+    options = default_test_options
+    options.coverage = true
+    path = File.tempname("deadfinder-chart", ".png")
+    options.visualize = path
+    Deadfinder.report_sink = IO::Memory.new
+    charts = ["json", "sarif", ""].map do |format|
+      options.output = format.empty? ? "" : "-"
+      options.output_format = format
+      Deadfinder.gen_output(options)
+      bytes = File.read(path)
+      File.delete(path)
+      bytes
+    end
+    charts.uniq.size.should eq 1
+    counts.should eq({"200" => 5, "404" => 1})
+  ensure
+    File.delete?(path) if path
+    Deadfinder.reset_report_sink
   end
 
   describe "--fail-on-dead" do
@@ -49,6 +91,25 @@ describe "reporting" do
       # would terminate the spec process if it fired.
       Deadfinder::CLI.run(["url", target, "-s", "--fail-on-dead"])
       Deadfinder.dead_findings?.should be_false
+    end
+
+    it "maps findings to the exit code only when the flag is given" do
+      Deadfinder.output["http://example.com"] = ["http://example.com/dead"]
+      options = default_test_options
+
+      Deadfinder::CLI.exit_code(options).should eq 0
+      options.fail_on_dead = true
+      Deadfinder::CLI.exit_code(options).should eq Deadfinder::EXIT_DEAD_FOUND
+    end
+
+    it "yields to an I/O failure, which exits 1 with or without the flag" do
+      Deadfinder.output["http://example.com"] = ["http://example.com/dead"]
+      Deadfinder.io_error "simulated by the spec"
+      options = default_test_options
+
+      Deadfinder::CLI.exit_code(options).should eq 1
+      options.fail_on_dead = true
+      Deadfinder::CLI.exit_code(options).should eq 1
     end
   end
 
@@ -162,6 +223,43 @@ describe "reporting" do
     end
   end
 
+  it "keeps first dispatch order across overlapping input batches" do
+    targets = %w(http://batch.test/c http://batch.test/a http://batch.test/b)
+    targets.each { |target| WebMock.stub(:get, target).to_return(body: "plain text") }
+    # Populate the accumulators in a different order, as concurrent workers can.
+    targets.reverse_each do |target|
+      Deadfinder.output[target] = [target + "/missing"]
+      Deadfinder.coverage_data[target] = Deadfinder::TargetCoverage.new(1, 1, {"404" => 1})
+    end
+    file = File.tempfile("deadfinder-batches", ".txt")
+    [targets.first(2), targets.last(2)].each do |batch|
+      File.write(file.path, batch.join('\n'))
+      Deadfinder.run_file(file.path, default_test_options)
+    end
+    json = JSON.parse(report_for("json", coverage: true))
+    json["dead_links"].as_h.keys.should eq targets
+    json["coverage"]["targets"].as_h.keys.should eq targets
+    Deadfinder.reset_state
+    targets.reverse_each { |target| Deadfinder.output[target] = ["missing"] }
+    JSON.parse(report_for("json")).as_h.keys.should eq targets.reverse
+  ensure
+    file.try &.delete
+  end
+
+  it "deduplicates after scrubbing without changing later groups or scans" do
+    links = ["bad\xff", "bad\xfe", "ok", "ok"]
+    Deadfinder.output["first"] = links
+    Deadfinder.output["empty"] = [] of String
+    Deadfinder.output["last"] = ["ok"]
+    2.times do
+      json = JSON.parse(report_for("json"))
+      json["first"].as_a.map(&.as_s).should eq ["bad�", "ok"]
+      json["empty"].as_a.should be_empty
+      json["last"].as_a.map(&.as_s).should eq ["ok"]
+    end
+    links.should eq ["bad\xff", "bad\xfe", "ok", "ok"]
+  end
+
   describe "dead_targets in the output" do
     it "is absent from JSON when nothing is dead" do
       json = JSON.parse(report_for("json"))
@@ -237,6 +335,34 @@ describe "reporting" do
       results.map { |r| r["ruleId"].as_s }.should contain "DEAD_TARGET"
     end
 
+    it "refreshes every SARIF message, location and source between groups" do
+      targets = %w(https://one.test https://two.test)
+      targets.each_with_index do |page, index|
+        Deadfinder.dead_targets[page] = (404 + index).to_s
+        Deadfinder.output[page] = [page + "/broken"]
+      end
+      results = JSON.parse(report_for("sarif"))["runs"][0]["results"].as_a
+      targets.each_with_index do |page, index|
+        results[index]["message"]["text"].as_s.should eq "Dead target: #{page} (#{404 + index})"
+        results[index]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"].as_s.should eq page
+        link = results[index + 2]
+        link["locations"][0]["physicalLocation"]["artifactLocation"]["uri"].as_s.should eq page + "/broken"
+        link["relatedLocations"][0]["physicalLocation"]["artifactLocation"]["uri"].as_s.should eq page
+        link["message"]["text"].as_s.should eq "Dead link detected: #{page}/broken (found on #{page})"
+      end
+    end
+
+    it "keeps streamed SARIF rule indices and related locations in order" do
+      target = "https://example.test"
+      Deadfinder.dead_targets[target] = "404"
+      Deadfinder.output[target] = [target + "/1", target + "/2"]
+      report = report_for("sarif", coverage: true)
+      report.should eq report_for("sarif")
+      results = JSON.parse(report)["runs"][0]["results"].as_a
+      results.map(&.["ruleIndex"].as_i).should eq [1, 0, 0]
+      results.last["relatedLocations"][0]["physicalLocation"]["artifactLocation"]["uri"].as_s.should eq target
+    end
+
     it "declares no DEAD_TARGET rule in SARIF when nothing is dead" do
       Deadfinder.output["http://example.com"] = ["http://example.com/dead"]
 
@@ -245,6 +371,11 @@ describe "reporting" do
       rules.should contain "DEAD_LINK"
       rules.should_not contain "DEAD_TARGET"
     end
+  end
+
+  it "preserves nonstandard numeric status labels" do
+    Deadfinder.record_dead_target("http://odd.test", 999, default_test_options)
+    Deadfinder.calculate_coverage.summary.overall_status_counts.should eq({"999" => 1})
   end
 
   describe "dead targets in coverage accounting" do
@@ -280,6 +411,26 @@ describe "reporting" do
 
       json = JSON.parse(report_for("json", coverage: true))
       json["coverage"]["summary"]["total_tested"].as_i.should eq 1
+    end
+
+    it "keeps public coverage snapshots independent for healthy pages" do
+      counts = {"200" => 2}
+      Deadfinder.coverage_data["page"] = Deadfinder::TargetCoverage.new(2, 0, counts)
+      snapshot = Deadfinder.calculate_coverage
+      counts["200"] = 3
+      snapshot.targets["page"].status_counts["200"].should eq 2
+      snapshot.targets["page"].status_counts.clear
+      counts["200"].should eq 3
+    end
+
+    it "isolates the merged histogram from both the scan and later reports" do
+      target = "http://gone.test"
+      counts = {"404" => 1}
+      Deadfinder.coverage_data[target] = Deadfinder::TargetCoverage.new(1, 1, counts)
+      Deadfinder.record_dead_target(target, 404, default_test_options)
+      Deadfinder.calculate_coverage.targets[target].status_counts.clear
+      counts.should eq({"404" => 1})
+      Deadfinder.calculate_coverage.targets[target].status_counts.should eq({"404" => 2})
     end
 
     it "leaves the module-level coverage_data untouched" do
@@ -343,6 +494,50 @@ describe "reporting" do
   end
 
   describe "-o - streams the report to STDOUT" do
+    %w(json sarif csv yaml yml toml).each do |format|
+      it "streams the same #{format} bytes as a file, with a final newline" do
+        Deadfinder.output["https://example.test"] = ["https://example.test/한글", "https://example.test/한글"]
+        Deadfinder.coverage_data["https://example.test"] = Deadfinder::TargetCoverage.new(1, 1, {"404" => 1})
+        expected = report_for(format, coverage: true)
+        sink = IO::Memory.new
+        Deadfinder.report_sink = sink
+        options = default_test_options
+        options.output = "-"
+        options.output_format = format
+        options.coverage = true
+        Deadfinder.gen_output(options)
+        sink.to_s.should eq(expected.chomp + "\n")
+      end
+    end
+
+    it "restores line buffering after writing a report" do
+      file = File.tempfile("deadfinder-sink")
+      file.flush_on_newline = true
+      Deadfinder.report_sink = file
+      options = default_test_options
+      options.output = "-"
+      Deadfinder.gen_output(options)
+      file.flush_on_newline?.should be_true
+      File.read(file.path).should eq "{}\n"
+    ensure
+      Deadfinder.reset_report_sink
+      file.try &.delete
+    end
+
+    it "tolerates a closed report pipe in every format" do
+      Deadfinder.output["https://example.test"] = ["https://example.test/" + ("x" * 65536)]
+      sink = IO::Memory.new
+      sink.close
+      Deadfinder.report_sink = sink
+      options = default_test_options
+      options.output = "-"
+      %w(json yaml csv toml sarif).each do |format|
+        options.output_format = format
+        Deadfinder.gen_output(options)
+        Deadfinder.io_failed?.should be_false
+      end
+    end
+
     it "writes the report to the report sink instead of a file named `-`" do
       Deadfinder.output["http://example.com"] = ["http://example.com/dead"]
       sink = IO::Memory.new

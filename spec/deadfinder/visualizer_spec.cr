@@ -19,14 +19,14 @@ describe Deadfinder::Visualizer do
       File.exists?(output_path).should be_false
     end
 
-    it "creates a valid 500x300 PNG with 200 status codes" do
+    it "creates a valid 500x300 PNG with green bars for 2xx status codes" do
       data = Deadfinder::CoverageResult.new(
         targets: {} of String => Deadfinder::CoverageTarget,
         summary: Deadfinder::CoverageSummary.new(
           total_tested: 10,
           total_dead: 0,
           overall_coverage_percentage: 0.0,
-          overall_status_counts: {"200" => 10}
+          overall_status_counts: {"200" => 5, "204" => 5}
         )
       )
       output_path = File.tempname("viz_test", ".png")
@@ -38,10 +38,9 @@ describe Deadfinder::Visualizer do
         canvas.width.should eq 500
         canvas.height.should eq 300
 
-        # Check for green pixels (200 status = green)
         green = StumpyPNG::RGBA.from_rgb8(0, 255, 0)
-        green_found = (110..180).any? { |y| canvas[250, y] == green }
-        green_found.should be_true
+        canvas[250, 125].should eq green
+        canvas[250, 160].should eq green
       ensure
         FileUtils.rm_rf(output_path)
       end
@@ -193,6 +192,59 @@ describe Deadfinder::Visualizer do
       end
     end
 
+    it "rounds each corner on the outer side of its centre" do
+      data = Deadfinder::CoverageResult.new(
+        targets: {} of String => Deadfinder::CoverageTarget,
+        summary: Deadfinder::CoverageSummary.new(
+          total_tested: 10,
+          total_dead: 0,
+          overall_coverage_percentage: 0.0,
+          overall_status_counts: {"200" => 10}
+        )
+      )
+      output_path = File.tempname("viz_test", ".png")
+      begin
+        Deadfinder::Visualizer.generate(data, output_path)
+        canvas = StumpyPNG.read(output_path)
+
+        outline = StumpyPNG::RGBA.new(0_u16, 0_u16, 0_u16, 32768_u16)
+        # Corner centres sit r=10 inside the frame (10,100)-(490,190), and
+        # {sx, sy} points from each centre towards its frame corner. The arc
+        # belongs strictly in that quadrant; a mirrored one lands in the
+        # opposite quadrant, inside the plot. Neither quadrant holds a border.
+        {
+          {20, 110, -1, -1}, {480, 110, 1, -1},
+          {20, 180, -1, 1}, {480, 180, 1, 1},
+        }.each do |(cx, cy, sx, sy)|
+          outer = inner = 0
+          (1..10).each do |dx|
+            (1..10).each do |dy|
+              outer += 1 if canvas[cx + sx * dx, cy + sy * dy] == outline
+              inner += 1 if canvas[cx - sx * dx, cy - sy * dy] == outline
+            end
+          end
+          outer.should be > 0
+          inner.should eq 0
+        end
+      ensure
+        FileUtils.rm_rf(output_path)
+      end
+    end
+
+    it "fills the whole bar when status proportions require rounding" do
+      statuses = {"200" => 1, "301" => 1, "404" => 1}
+      summary = Deadfinder::CoverageSummary.new(3, 1, 33.33, statuses)
+      data = Deadfinder::CoverageResult.new({} of String => Deadfinder::CoverageTarget, summary)
+      path = File.tempname("deadfinder-rounding", ".png")
+
+      Deadfinder::Visualizer.generate(data, path)
+
+      canvas = StumpyPNG.read(path)
+      canvas[250, 179].alpha.should eq UInt16::MAX
+    ensure
+      File.delete?(path) if path
+    end
+
     it "skips zero-height bars" do
       data = Deadfinder::CoverageResult.new(
         targets: {} of String => Deadfinder::CoverageTarget,
@@ -252,8 +304,15 @@ describe Deadfinder::Visualizer do
       # Parent directory does not exist -> StumpyPNG.write raises IO::Error,
       # which must be handled gracefully rather than crashing the run.
       bad_path = File.join(Dir.tempdir, "deadfinder_no_such_dir_#{Time.utc.to_unix_ns}", "viz.png")
-      Deadfinder::Visualizer.generate(data, bad_path)
-      File.exists?(bad_path).should be_false
+      Deadfinder.reset_state
+      begin
+        Deadfinder::Visualizer.generate(data, bad_path)
+        File.exists?(bad_path).should be_false
+        # Same rule as an unwritable report: the CLI exits 1 on this.
+        Deadfinder.io_failed?.should be_true
+      ensure
+        Deadfinder.reset_state
+      end
     end
   end
 end

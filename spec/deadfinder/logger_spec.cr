@@ -1,10 +1,38 @@
 require "../spec_helper"
 
+private class DisconnectedLog < IO
+  getter writes = 0
+
+  def read(slice : Bytes) : Int32
+    0
+  end
+
+  def write(slice : Bytes) : Nil
+    @writes += 1
+    raise IO::Error.from_os_error("broken pipe", Errno::EPIPE)
+  end
+end
+
 describe Deadfinder::Logger do
   before_each do
     Deadfinder::Logger.silent = false
     Deadfinder::Logger.verbose = false
     Deadfinder::Logger.debug = false
+  end
+
+  it "stops writing after EPIPE until the sink changes" do
+    original = Deadfinder::Logger.sink
+    pipe = DisconnectedLog.new
+    Deadfinder::Logger.sink = pipe
+    Deadfinder::Logger.buffered { Deadfinder::Logger.info "first" }
+    Deadfinder::Logger.info "again"
+    pipe.writes.should eq 1
+    new_sink = IO::Memory.new
+    Deadfinder::Logger.sink = new_sink
+    Deadfinder::Logger.info "ready"
+    new_sink.to_s.should contain "ready"
+  ensure
+    Deadfinder::Logger.sink = original if original
   end
 
   describe ".apply_options" do
@@ -154,6 +182,43 @@ describe Deadfinder::Logger do
       sink.to_s.should contain "http://worker.test/gone"
     end
 
+    it "emits identical bytes for direct and buffered lines" do
+      original = Deadfinder::Logger.sink
+      direct = IO::Memory.new
+      Deadfinder::Logger.sink = direct
+      Deadfinder::Logger.target "example"
+      Deadfinder::Logger.found "missing"
+      buffered = IO::Memory.new
+      Deadfinder::Logger.sink = buffered
+      Deadfinder::Logger.buffered do
+        Deadfinder::Logger.target "example"
+        Deadfinder::Logger.found "missing"
+      end
+      buffered.to_s.should eq direct.to_s
+      buffered.to_s.lines.size.should eq 2
+    ensure
+      Deadfinder::Logger.sink = original if original
+    end
+
+    it "restores the parent buffer when a nested scope fails" do
+      outer = IO::Memory.new
+      inner = IO::Memory.new
+      Deadfinder::Logger.silent = false
+      Deadfinder::Logger.with_buffer(outer) do
+        expect_raises(Exception, "interrupted") do
+          Deadfinder::Logger.with_buffer(inner) do
+            Deadfinder::Logger.info "inner"
+            raise "interrupted"
+          end
+        end
+        Deadfinder::Logger.info "outer"
+      end
+      outer.to_s.should contain "outer"
+      outer.to_s.should_not contain "inner"
+      inner.to_s.should contain "inner"
+      Deadfinder::Logger.current_buffer.should be_nil
+    end
+
     it "releases the sink again on the way out" do
       Deadfinder::Logger.current_buffer.should be_nil
       Deadfinder::Logger.with_buffer(IO::Memory.new) do
@@ -176,6 +241,15 @@ describe Deadfinder::Logger do
       end
       Deadfinder::Logger.current_buffer.should be_nil
     end
+  end
+
+  it "skips debug formatting unless the message can be logged" do
+    calls = 0
+    Deadfinder::Logger.debug { (calls += 1).to_s }
+    Deadfinder::Logger.silent = true
+    Deadfinder::Logger.debug = true
+    Deadfinder::Logger.debug { (calls += 1).to_s }
+    calls.should eq 0
   end
 
   describe "output suppression in silent mode" do

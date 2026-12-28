@@ -20,6 +20,7 @@ require 'open3'
 require 'tempfile'
 require 'toml-rb'
 require 'yaml'
+require_relative 'proxy'
 
 HARNESS_ROOT = __dir__
 
@@ -48,15 +49,27 @@ def substitute_base(text, base)
   text.gsub('{{BASE}}', base)
 end
 
-def run_case(base, name:, args:, format:, golden:, stdin: nil, extra_files: {})
+# `broken_stdout` runs the binary un-silenced with STDOUT wired to a pipe whose
+# reader is already gone — what `deadfinder ... | head -1` leaves behind — so
+# the first log line hits EPIPE. The scan must still finish, exit 0 and write
+# the `-o` report.
+def run_case(base, name:, args:, format:, golden:, stdin: nil, extra_files: {}, broken_stdout: false)
   extra_files.each do |path, content|
     File.write(path, substitute_base(content, base))
   end
 
   Tempfile.create(['deadfinder', ".#{format}"]) do |tmp|
     resolved_args = substitute_base(args, base)
-    cmd = "#{BIN} #{resolved_args} -o #{tmp.path} -f #{format} -s"
-    stdout, stderr, status = Open3.capture3(cmd, stdin_data: stdin || '')
+    cmd = "#{BIN} -o #{tmp.path} -f #{format}#{' -s' unless broken_stdout} #{resolved_args}"
+    stdout, stderr, status = if broken_stdout
+                               reader, writer = IO.pipe
+                               reader.close
+                               pid = Process.spawn(cmd, in: File::NULL, out: writer, err: File::NULL)
+                               writer.close
+                               ['', '', Process.wait2(pid).last]
+                             else
+                               Open3.capture3(cmd, stdin_data: stdin || '')
+                             end
 
     unless status.success?
       warn "FAIL: #{name} — exit #{status.exitstatus}"
@@ -106,6 +119,19 @@ urls_file = File.join(Dir.tmpdir, "deadfinder_compat_urls_#{Process.pid}.txt")
 
 results = []
 
+[['pipe'], ['file', '-']].each do |args|
+  Tempfile.create('deadfinder_stdin_error') do |error|
+    File.open(File::NULL, 'w') do |write_only|
+      pid = Process.spawn(BIN, *args, '-s', in: write_only, out: File::NULL, err: error)
+      status = Process.wait2(pid).last
+      stderr = File.read(error.path)
+      passed = status.exitstatus == 1 && stderr.start_with?('Error: Failed to read STDIN:')
+      warn "FAIL: #{args.join(' ')} with unreadable STDIN — exit #{status.exitstatus}\n#{stderr}" unless passed
+      results << passed
+    end
+  end
+end
+
 results << run_case(base,
                     name: 'url_json',
                     args: 'url {{BASE}}/index.html',
@@ -144,10 +170,31 @@ results << run_case(base,
                     extra_files: { urls_file => "{{BASE}}/index.html\n" })
 
 results << run_case(base,
+                    name: 'file_json_after_option_terminator',
+                    args: "file -- #{urls_file}",
+                    format: 'json',
+                    golden: "#{HARNESS_ROOT}/golden/file_json.json",
+                    extra_files: { urls_file => "{{BASE}}/index.html\n" })
+
+stdout, stderr, status = Open3.capture3(BIN, 'version', '--', 'extra')
+rejected = status.exitstatus == 1 && stderr.include?('unexpected argument')
+warn "FAIL: version with trailing argument — exit #{status.exitstatus}\n#{stdout}#{stderr}" unless rejected
+results << rejected
+
+results << run_case(base,
                     name: 'pipe_json',
                     args: 'pipe',
                     format: 'json',
                     golden: "#{HARNESS_ROOT}/golden/pipe_json.json",
                     stdin: substitute_base("{{BASE}}/index.html\n", base))
+
+results << run_case(base,
+                    name: 'url_json_broken_stdout',
+                    args: 'url {{BASE}}/index.html',
+                    format: 'json',
+                    golden: "#{HARNESS_ROOT}/golden/url_json.json",
+                    broken_stdout: true)
+
+results << https_proxy_roundtrip(BIN)
 
 exit(results.all? ? 0 : 1)

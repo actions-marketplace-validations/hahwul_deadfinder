@@ -127,6 +127,11 @@ describe "request layer" do
           .should eq Deadfinder::HttpClient.origin_key(URI.parse("https://example.com:443/b"))
       end
 
+      it "shares origin keys between case variants of a host and scheme" do
+        Deadfinder::HttpClient.origin_key(URI.parse("HTTPS://EXAMPLE.com/a"))
+          .should eq Deadfinder::HttpClient.origin_key(URI.parse("https://example.com/b"))
+      end
+
       it "separates hosts, ports and schemes" do
         a = Deadfinder::HttpClient.origin_key(URI.parse("http://example.com/"))
         b = Deadfinder::HttpClient.origin_key(URI.parse("http://example.com:8080/"))
@@ -136,7 +141,41 @@ describe "request layer" do
       end
     end
 
+    describe ".fetch_for_anchors" do
+      it "drains binaries and failed responses but keeps successful XHTML" do
+        { {"application/pdf", 200}, {"text/html", 503}, {"Application/XHTML+XML; charset=utf-8", 200} }.each_with_index do |(type, status), i|
+          url = "http://example.test/doc-#{i}"
+          body = IO::Memory.new("test document")
+          WebMock.stub(:get, url).to_return(body_io: body, status: status, headers: HTTP::Headers{"Content-Type" => type})
+          code, content = Deadfinder::HttpClient.fetch_for_anchors(URI.parse(url), default_test_options, HTTP::Headers.new)
+          body.pos.should eq body.size
+          code.should eq status
+          content.should eq(i == 2 ? "test document" : nil)
+        end
+      end
+    end
+
     describe ".check" do
+      it "preserves GET bodies for library callers by default" do
+        url = "http://example.com/body"
+        WebMock.stub(:get, url).to_return(body_io: IO::Memory.new("hello"))
+        response = Deadfinder::HttpClient.check(URI.parse(url), policy_options, HTTP::Headers.new)
+        response.body.should eq "hello"
+      end
+
+      it "drains a confirming GET without retaining the body or losing headers" do
+        url = "http://example.com/large"
+        body = IO::Memory.new("x" * 1_000_000)
+        WebMock.stub(:head, url).to_return(status: 405)
+        WebMock.stub(:get, url).to_return(body_io: body, status: 503, headers: HTTP::Headers{"Retry-After" => "0"})
+        response = Deadfinder::HttpClient.check(URI.parse(url), default_test_options, HTTP::Headers.new, discard_body: true)
+        response.status_code.should eq 503
+        response.headers["Retry-After"].should eq "0"
+        response.body.should be_empty
+        response.body_io?.should be_nil
+        body.pos.should eq body.size
+      end
+
       it "uses HEAD alone when the server answers it happily" do
         # No GET stub: WebMock raises on any unstubbed request, so this fails
         # loudly if a GET is issued.
@@ -154,6 +193,60 @@ describe "request layer" do
         options = default_test_options
         Deadfinder::HttpClient.check(URI.parse("http://example.com/nohead"), options, HTTP::Headers.new)
           .status_code.should eq 200
+      end
+
+      it "confirms a HEAD status marked dead by a custom policy" do
+        WebMock.stub(:head, "http://example.com/empty").to_return(status: 204)
+        WebMock.stub(:get, "http://example.com/empty").to_return(status: 200)
+        options = default_test_options
+        options.dead_status = "204"
+
+        Deadfinder::HttpClient.check(URI.parse("http://example.com/empty"), options, HTTP::Headers.new)
+          .status_code.should eq 200
+      end
+
+      it "confirms a HEAD redirect when redirects count as findings" do
+        WebMock.stub(:head, "http://example.com/head-moved").to_return(status: 302)
+        WebMock.stub(:get, "http://example.com/head-moved").to_return(status: 200)
+        options = default_test_options
+        options.include30x = true
+
+        Deadfinder::HttpClient.check(URI.parse("http://example.com/head-moved"), options, HTTP::Headers.new)
+          .status_code.should eq 200
+      end
+
+      it "confirms a HEAD read timeout with a GET" do
+        WebMock.stub(:head, "http://example.com/slow-head").to_return do
+          raise IO::TimeoutError.new("Read timed out")
+        end
+        WebMock.stub(:get, "http://example.com/slow-head").to_return(status: 200)
+
+        Deadfinder::HttpClient.check(URI.parse("http://example.com/slow-head"), default_test_options, HTTP::Headers.new)
+          .status_code.should eq 200
+      end
+
+      it "propagates a HEAD connect timeout without a GET" do
+        WebMock.stub(:head, "http://example.com/slow-connect").to_return do
+          raise IO::TimeoutError.new("Connect timed out")
+        end
+        WebMock.stub(:get, "http://example.com/slow-connect").to_return(status: 200)
+
+        expect_raises(IO::TimeoutError, "Connect timed out") do
+          Deadfinder::HttpClient.check(URI.parse("http://example.com/slow-connect"), default_test_options, HTTP::Headers.new)
+        end
+      end
+
+      it "observes the retry delay on a HEAD before sending its confirming GET" do
+        url = "http://example.com/rate-limited-head"
+        WebMock.stub(:head, url).to_return(status: 429, headers: {"Retry-After" => "1"})
+        WebMock.stub(:get, url).to_return(status: 200)
+
+        elapsed = Time.measure do
+          Deadfinder::HttpClient.check(URI.parse(url), default_test_options, HTTP::Headers.new)
+            .status_code.should eq 200
+        end
+
+        elapsed.should be >= 1.second
       end
 
       it "confirms a 501 with a GET" do
@@ -254,6 +347,18 @@ describe "request layer" do
         pool.try &.close_all
       end
 
+      it "retires abandoned origins when another host checks in" do
+        pool = Deadfinder::HttpClient::ConnectionPool.new(2.milliseconds)
+        pool.checkin("stale", HTTP::Client.new("stale.test"))
+        sleep 5.milliseconds
+        pool.checkin("active", HTTP::Client.new("active.test"))
+        pool.idle_count("stale").should eq 0
+        pool.idle_count("active").should eq 1
+        pool.total_idle.should eq 1
+      ensure
+        pool.try &.close_all
+      end
+
       it "keys clients by origin" do
         pool = Deadfinder::HttpClient::ConnectionPool.new
         pool.checkin("a", HTTP::Client.new("a.example.com"))
@@ -317,6 +422,20 @@ describe "request layer" do
     end
 
     describe Deadfinder::HttpClient::HostThrottle do
+      it "extends the wait for a request already queued when a penalty arrives" do
+        throttle = Deadfinder::HttpClient::HostThrottle.new
+        throttle.acquire("h", 40.milliseconds)
+        elapsed = Channel(Time::Span).new
+        spawn do
+          elapsed.send(Time.measure { throttle.acquire("h", 40.milliseconds) })
+        end
+        Fiber.yield
+
+        throttle.penalize("h", 120.milliseconds)
+
+        elapsed.receive.should be >= 120.milliseconds
+      end
+
       it "does not wait when no delay is configured" do
         throttle = Deadfinder::HttpClient::HostThrottle.new
         started = Time.measure do
@@ -332,6 +451,16 @@ describe "request layer" do
         end
         # First call takes its slot immediately; the next two wait one interval each.
         elapsed.should be >= 70.milliseconds
+      end
+
+      it "reclaims old origins without forgetting active penalties" do
+        throttle = Deadfinder::HttpClient::HostThrottle.new
+        throttle.penalize("busy", 1.minute)
+        200.times { |i| throttle.reserve(i.to_s, 1.millisecond) }
+        sleep 5.milliseconds
+        512.times { throttle.reserve("active", 1.nanosecond) }
+        throttle.tracked_origins.should be <= 2
+        throttle.reserve("busy", Time::Span.zero).should be > Time::Span.zero
       end
 
       it "throttles per host, so a slow host does not stall the others" do
@@ -367,6 +496,48 @@ describe "request layer" do
   end
 
   describe "retrying transient failures" do
+    it "reports a malformed link without entering network backoff" do
+      target = "http://bad-port.test/"
+      url = "https://bad-port.test:bad/link"
+      options = default_test_options
+      options.retries = 3
+      args = make_runner_args
+      log = IO::Memory.new
+      Deadfinder::Logger.silent = false
+      Deadfinder::Logger.debug = true
+      Deadfinder::Logger.with_buffer(log) do
+        Deadfinder::Runner.new.check_request(*job_for(url), target, options, **args)
+      end
+      args[:status_cache][url].should eq Deadfinder::Runner::ERROR_STATUS
+      log.to_s.should_not contain "Retrying"
+    end
+
+    it "accepts the largest retry count for a successful request" do
+      target = "http://retry-max.test/"
+      WebMock.stub(:get, target).to_return(body: "<html></html>")
+      options = default_test_options
+      options.retries = Int32::MAX
+
+      Deadfinder.run_url(target, options)
+
+      Deadfinder.dead_targets.should be_empty
+    end
+
+    it "throttles the origin after a final response with Retry-After" do
+      target = URI.parse("http://retry-final.test/")
+      WebMock.stub(:get, target.to_s).to_return(status: 503, headers: {"Retry-After" => "60"})
+      options = default_test_options
+      options.timeout = 2
+
+      Deadfinder.run_url(target.to_s, options)
+
+      Deadfinder.dead_targets[target.to_s].should eq "503"
+      key = Deadfinder::HttpClient.origin_key(target)
+      wait = Deadfinder::HttpClient.throttle.reserve(key, Time::Span.zero)
+      wait.should be > Time::Span.zero
+      wait.should be <= 2.seconds
+    end
+
     it "retries a 5xx and caches the eventual success, not the transient failure" do
       target = "http://example.com"
       html = %(<html><body><a href="http://example.com/flaky">F</a></body></html>)
@@ -494,6 +665,169 @@ describe "request layer" do
       Deadfinder::Runner.new.run(target, options, **args)
 
       calls.should eq 1
+    end
+
+    it "retries the target page itself, so one transient 503 does not write the target off" do
+      target = "http://flaky-target.test/"
+      html = %(<html><body><a href="http://flaky-target.test/gone">G</a></body></html>)
+      calls = 0
+      WebMock.stub(:get, target).to_return do |_request|
+        calls += 1
+        calls == 1 ? HTTP::Client::Response.new(503, body: "busy") : HTTP::Client::Response.new(200, body: html)
+      end
+      WebMock.stub(:get, "http://flaky-target.test/gone").to_return(status: 404)
+
+      options = default_test_options
+      options.http_method = "get"
+      options.retries = 1
+      args = make_runner_args
+
+      Deadfinder::Runner.new.run(target, options, **args)
+
+      calls.should eq 2
+      Deadfinder.dead_targets.should be_empty
+      # The links come from the page that finally answered, not the 503 body.
+      args[:output][target].should eq ["http://flaky-target.test/gone"]
+    end
+
+    it "applies Retry-After to the origin that answered after a redirect" do
+      source = URI.parse("http://redirect-source.test/")
+      destination = URI.parse("http://redirect-destination.test/")
+      WebMock.stub(:get, source.to_s).to_return(status: 302, headers: {"Location" => destination.to_s})
+
+      order = Channel(Symbol).new(2)
+      throttle = Deadfinder::HttpClient.throttle
+      calls = 0
+      WebMock.stub(:get, destination.to_s).to_return do |_request|
+        calls += 1
+        next HTTP::Client::Response.new(200) unless calls == 1
+
+        # These probes run once the retry loop sleeps, after it records the penalty.
+        spawn do
+          throttle.acquire(Deadfinder::HttpClient.origin_key(source), Time::Span.zero)
+          order.send(:source)
+        end
+        spawn do
+          throttle.acquire(Deadfinder::HttpClient.origin_key(destination), Time::Span.zero)
+          order.send(:destination)
+        end
+        HTTP::Client::Response.new(503, headers: HTTP::Headers{"Retry-After" => "1"})
+      end
+
+      options = default_test_options
+      options.retries = 1
+      response, final_uri = Deadfinder::Runner.new.fetch_document(source, options, HTTP::Headers.new)
+
+      {order.receive, order.receive}.should eq({:source, :destination})
+      response.status_code.should eq 200
+      final_uri.should eq destination
+    end
+
+    it "keeps the final error page for scanning after draining earlier failures" do
+      target = "http://still-busy.test/"
+      attempts = 0
+      WebMock.stub(:get, target).to_return do
+        attempts += 1
+        HTTP::Client::Response.new(503, body: %(<a href="/attempt-#{attempts}">link</a>))
+      end
+      options = default_test_options
+      options.retries = 1
+      args = make_runner_args
+      args[:status_cache][target + "attempt-2"] = 404
+      Deadfinder::Runner.new.run(target, options, **args)
+      attempts.should eq 2
+      args[:output][target].should eq [target + "attempt-2"]
+    end
+
+    it "retries a target page whose connection failed" do
+      target = "http://reset-target.test/"
+      calls = 0
+      WebMock.stub(:get, target).to_return do |_request|
+        calls += 1
+        raise IO::Error.new("connection reset") if calls == 1
+        HTTP::Client::Response.new(200, body: "<html><body></body></html>")
+      end
+
+      options = default_test_options
+      options.retries = 1
+
+      Deadfinder::Runner.new.run(target, options, **make_runner_args)
+
+      calls.should eq 2
+      Deadfinder.dead_targets.should be_empty
+    end
+
+    it "records a target that is still failing after the last attempt, exactly as before" do
+      busy = "http://busy-target.test/"
+      down = "http://down-target.test/"
+      busy_calls = 0
+      down_calls = 0
+      WebMock.stub(:get, busy).to_return do |_request|
+        busy_calls += 1
+        HTTP::Client::Response.new(503, body: "busy")
+      end
+      WebMock.stub(:get, down).to_return do |_request|
+        down_calls += 1
+        raise IO::Error.new("connection reset")
+      end
+
+      options = default_test_options
+      options.retries = 1
+
+      Deadfinder::Runner.new.run(busy, options, **make_runner_args)
+      Deadfinder::Runner.new.run(down, options, **make_runner_args)
+
+      busy_calls.should eq 2
+      down_calls.should eq 2
+      Deadfinder.dead_targets.should eq({busy => "503", down => "error"})
+    end
+
+    it "fetches the target page exactly once when --retry is 0, and never retries a 404" do
+      busy = "http://busy-once.test/"
+      gone = "http://gone-target.test/"
+      busy_calls = 0
+      gone_calls = 0
+      WebMock.stub(:get, busy).to_return do |_request|
+        busy_calls += 1
+        HTTP::Client::Response.new(503, body: "busy")
+      end
+      WebMock.stub(:get, gone).to_return do |_request|
+        gone_calls += 1
+        HTTP::Client::Response.new(404, body: "")
+      end
+
+      options = default_test_options
+      options.retries = 0
+      Deadfinder::Runner.new.run(busy, options, **make_runner_args)
+      options.retries = 2
+      Deadfinder::Runner.new.run(gone, options, **make_runner_args)
+
+      busy_calls.should eq 1
+      gone_calls.should eq 1
+      Deadfinder.dead_targets.should eq({busy => "503", gone => "404"})
+    end
+
+    it "retries the sitemap document too" do
+      sitemap = "http://flaky-sitemap.test/sitemap.xml"
+      xml = %(<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>http://flaky-sitemap.test/page</loc></url></urlset>)
+      calls = 0
+      WebMock.stub(:get, sitemap).to_return do |_request|
+        calls += 1
+        calls == 1 ? HTTP::Client::Response.new(503, body: "busy") : HTTP::Client::Response.new(200, body: xml)
+      end
+      WebMock.stub(:get, "http://flaky-sitemap.test/page")
+        .to_return(body: %(<html><body><a href="http://flaky-sitemap.test/gone">G</a></body></html>))
+      WebMock.stub(:get, "http://flaky-sitemap.test/gone").to_return(status: 404)
+
+      options = default_test_options
+      options.http_method = "get"
+      options.retries = 1
+
+      Deadfinder.run_sitemap(sitemap, options)
+
+      calls.should eq 2
+      Deadfinder.dead_targets.should be_empty
+      Deadfinder.output["http://flaky-sitemap.test/page"].should eq ["http://flaky-sitemap.test/gone"]
     end
 
     it "bounds an outsized Retry-After by --timeout so a hostile header cannot hang the run" do
@@ -676,6 +1010,34 @@ describe "request layer" do
   end
 
   describe "--delay" do
+    it "leaves the global request permit free while an origin is throttled" do
+      slow = URI.parse("http://slow-origin.test/")
+      fast = URI.parse("http://fast-origin.test/")
+      started = [] of URI
+      {slow, fast}.each do |uri|
+        WebMock.stub(:get, uri.to_s).to_return do
+          started << uri
+          HTTP::Client::Response.new(200, "")
+        end
+      end
+      options = default_test_options
+      options.concurrency = 1
+      Deadfinder::HttpClient.throttle.penalize(Deadfinder::HttpClient.origin_key(slow), 100.milliseconds)
+      done = Channel(Nil).new
+      runner = Deadfinder::Runner.new
+      spawn do
+        runner.fetch_document(slow, options, HTTP::Headers.new)
+      ensure
+        done.send(nil)
+      end
+      Fiber.yield
+
+      runner.fetch_document(fast, options, HTTP::Headers.new)
+      done.receive
+
+      started.should eq [fast, slow]
+    end
+
     it "spaces requests to one host without stalling another" do
       target = "http://example.com"
       html = <<-HTML

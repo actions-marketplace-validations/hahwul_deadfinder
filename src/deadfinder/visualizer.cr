@@ -17,18 +17,23 @@ module Deadfinder
       # Sort statuses by count descending
       sorted_statuses = status_counts.to_a.sort_by { |_, v| -v }
 
+      cumulative = 0_i64
+      bar_top = current_y
       sorted_statuses.each do |status, count|
-        height = (count.to_f / total_tested * bar_height).to_i
-        next if height == 0
+        # Round cumulative boundaries to keep independently rounded segments
+        # from leaving blank rows at the bottom of the bar.
+        cumulative += count
+        next_y = bar_top + (cumulative * bar_height + total_tested // 2) // total_tested
+        next if next_y <= current_y
 
         color = status_color(status)
 
-        (current_y...(current_y + height)).each do |y|
+        (current_y...next_y).each do |y|
           (20..480).each do |x|
             canvas[x, y] = color
           end
         end
-        current_y += height
+        current_y = next_y
       end
 
       # Draw rounded outline around the bar area
@@ -59,13 +64,13 @@ module Deadfinder
       begin
         StumpyPNG.write(canvas, output_path)
       rescue ex : IO::Error
-        Deadfinder::Logger.error "Failed to write visualization to #{output_path}: #{ex.message}"
+        Deadfinder.io_error "Failed to write visualization to #{output_path}: #{ex.message}"
       end
     end
 
     private def self.status_color(status : String) : StumpyPNG::RGBA
       case status
-      when "200"
+      when /^2\d{2}$/
         StumpyPNG::RGBA.from_rgb8(0, 255, 0) # Green
       when /^3\d{2}$/
         StumpyPNG::RGBA.from_rgb8(255, 165, 0) # Orange
@@ -80,12 +85,14 @@ module Deadfinder
 
     private def self.draw_corners(canvas, x1, y1, x2, y2, r, color)
       # One quarter circle per corner centre (top-left, top-right, bottom-left,
-      # bottom-right) and the angles it sweeps.
+      # bottom-right) and the angles it sweeps. Screen y grows downward, so 90
+      # points down and 270 up: each sweep runs between the two borders that
+      # meet at that corner, on the outer side of the centre.
       {
-        {x1 + r, y1 + r, 0..90},
-        {x2 - r, y1 + r, 90..180},
-        {x1 + r, y2 - r, 270..360},
-        {x2 - r, y2 - r, 180..270},
+        {x1 + r, y1 + r, 180..270},
+        {x2 - r, y1 + r, 270..360},
+        {x1 + r, y2 - r, 90..180},
+        {x2 - r, y2 - r, 0..90},
       }.each do |(cx, cy, angles)|
         angles.each do |angle|
           rad = angle * Math::PI / 180

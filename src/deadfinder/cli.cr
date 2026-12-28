@@ -58,7 +58,8 @@ module Deadfinder
           exit
         end
 
-        parser.unknown_args do |remaining, _|
+        parser.unknown_args do |before_dash, after_dash|
+          remaining = before_dash + after_dash
           if remaining.size > 0
             subcommand = remaining[0]
             positional_arg = remaining[1]? if remaining.size > 1
@@ -109,6 +110,12 @@ module Deadfinder
           STDERR.puts "Error: unsupported method: #{options.http_method} (allowed: #{HttpClient::METHODS.join(", ")})"
           exit 1
         end
+        begin
+          HttpClient.validate_proxy!(options)
+        rescue ex : ArgumentError
+          STDERR.puts "Error: #{ex.message}"
+          exit 1
+        end
         {"match" => options.match, "ignore" => options.ignore}.each do |name, pattern|
           next if pattern.empty?
           begin
@@ -123,6 +130,21 @@ module Deadfinder
           STDERR.puts "Error: unsupported output format: #{options.output_format} (allowed: #{allowed_formats.join(", ")})"
           exit 1
         end
+      end
+
+      # Crystal 1.22 makes STDOUT/STDERR exit(141) on EPIPE instead of raising,
+      # which killed a scan at its next log line once the reader went away
+      # (`deadfinder ... -o report.json | head -1`): no report, no
+      # `--fail-on-dead` exit code. Opt back into the IO::Error that the logger
+      # and the report writer already swallow. Only for the scanning commands:
+      # help, usage, version and completion output have no rescue around their
+      # `puts`, and a quiet exit 141 is the right ending for them. The setter
+      # does not exist before 1.22, where a broken pipe raised to begin with.
+      if subcommand && ["pipe", "file", "url", "sitemap"].includes?(subcommand)
+        {% if IO::FileDescriptor.has_method?("exit_on_broken_pipe=") %}
+          STDOUT.exit_on_broken_pipe = false
+          STDERR.exit_on_broken_pipe = false
+        {% end %}
       end
 
       # Auto-enable coverage if visualize is set
@@ -202,8 +224,15 @@ module Deadfinder
     # contract is that every scan exits 0, and `spec/compat/run.rb` asserts it.
     # Exit 1 stays reserved for usage/IO errors, so findings get their own code.
     private def self.exit_on_findings(options : Options) : Nil
-      return unless options.fail_on_dead
-      exit Deadfinder::EXIT_DEAD_FOUND if Deadfinder.dead_findings?
+      code = exit_code(options)
+      exit code unless code == 0
+    end
+
+    # An I/O failure wins over the findings code: a report that was never
+    # written, or a list that was never read, makes the findings meaningless.
+    def self.exit_code(options : Options) : Int32
+      return 1 if Deadfinder.io_failed?
+      options.fail_on_dead && Deadfinder.dead_findings? ? Deadfinder::EXIT_DEAD_FOUND : 0
     end
   end
 end

@@ -25,6 +25,44 @@ describe Deadfinder do
       Deadfinder.coverage_data.should be_empty
       Deadfinder.status_cache.should be_empty
     end
+
+    it "releases large caches while clearing references held by callers" do
+      cache = Deadfinder.status_cache
+      5000.times { |i| cache[i.to_s] = 200 }
+      Deadfinder.reset_state
+      cache.should be_empty
+      Deadfinder.status_cache.should be_empty
+      Deadfinder.status_cache.should_not be cache
+    end
+
+    it "retires idle clients and throttles between embedded runs" do
+      pool = Deadfinder::HttpClient.pool
+      pool.checkin("example", HTTP::Client.new("example.test"))
+      throttle = Deadfinder::HttpClient.throttle
+      throttle.penalize("example", 1.minute)
+      Deadfinder.reset_state
+      pool.total_idle.should eq 0
+      throttle.reserve("example", Time::Span.zero).should eq Time::Span.zero
+    end
+
+    it "clears a recorded I/O failure" do
+      Deadfinder.io_error "simulated by the spec"
+      Deadfinder.io_failed?.should be_true
+
+      Deadfinder.reset_state
+
+      Deadfinder.io_failed?.should be_false
+    end
+  end
+
+  it "honors silent mode before the first embedded target is dispatched" do
+    log = IO::Memory.new
+    WebMock.stub(:get, "https://silent.test/").to_return(status: 404)
+    Deadfinder::Logger.with_buffer(log) do
+      Deadfinder.run_with_target("https://silent.test/", default_test_options)
+    end
+    log.size.should eq 0
+    Deadfinder.dead_targets["https://silent.test/"].should eq "404"
   end
 
   describe "#run_url" do
@@ -133,6 +171,15 @@ describe Deadfinder do
       Deadfinder.run_file(missing, options)
 
       Deadfinder.output.should be_empty
+    end
+
+    it "records an unreadable input file as an I/O failure" do
+      # Scanning nothing must not look like a clean scan: the CLI exits 1 on this.
+      missing = File.join(Dir.tempdir, "deadfinder_missing_#{Time.utc.to_unix_ns}.txt")
+
+      Deadfinder.run_file(missing, default_test_options)
+
+      Deadfinder.io_failed?.should be_true
     end
 
     it "does not double-count coverage when a target is listed more than once" do
@@ -411,6 +458,19 @@ describe Deadfinder do
   end
 
   describe ".read_targets" do
+    it "still counts each rejected line while skipping repeated valid targets" do
+      input = IO::Memory.new("bad\nhttps://a.test\n" * 12)
+      log = IO::Memory.new
+      silent = Deadfinder::Logger.silent?
+      Deadfinder::Logger.silent = false
+      Deadfinder::Logger.with_buffer(log) do
+        Deadfinder.read_targets(input, 0).should eq ["https://a.test"]
+      end
+      log.to_s.should contain "Skipped 12 invalid targets in total"
+    ensure
+      Deadfinder::Logger.silent = silent if !silent.nil?
+    end
+
     it "normalizes, dedupes and preserves first-seen order" do
       io = IO::Memory.new(<<-LIST)
         #{Deadfinder::UTF8_BOM}http://a.test
@@ -480,6 +540,27 @@ describe Deadfinder do
       Deadfinder.output["http://mock-sitemap.test/page1"].should contain "http://mock-sitemap.test/dead1"
     end
 
+    it "records a successful sitemap status marked dead and still scans its pages" do
+      sitemap = "http://sm-status.test/sitemap.xml"
+      page = "http://sm-status.test/page"
+      broken = "http://sm-status.test/broken"
+      WebMock.stub(:get, sitemap)
+        .to_return(status: 201, body: %(<urlset><url><loc>#{page}</loc></url></urlset>))
+      WebMock.stub(:get, page).to_return(body: %(<html><a href="#{broken}">Broken link</a></html>))
+      WebMock.stub(:get, broken).to_return(status: 404)
+
+      log = IO::Memory.new
+      Deadfinder::Logger.sink = log
+      options = default_test_options
+      options.silent = false
+      options.dead_status = "201"
+      Deadfinder.run_sitemap(sitemap, options)
+
+      Deadfinder.dead_targets.should eq({sitemap => "201"})
+      Deadfinder.output[page].should eq([broken])
+      log.to_s.should contain "Sitemap returned HTTP 201: #{sitemap}"
+    end
+
     it "terminates on a cyclic sitemap index without infinite recursion" do
       # a.xml references b.xml, b.xml references a.xml — must not loop.
       sitemap_a = <<-XML
@@ -523,6 +604,19 @@ describe Deadfinder do
 
       Deadfinder.output["http://mock-sitemap2.test/page1"]?.should_not be_nil
       Deadfinder.output["http://mock-sitemap2.test/page1"].should contain "http://mock-sitemap2.test/broken"
+    end
+
+    it "does not fetch a redirected sitemap again when it references its final URL" do
+      sitemap = "http://sm-alias.test/index.xml"
+      canonical = "http://sm-alias.test/canonical.xml"
+      WebMock.stub(:get, sitemap).to_return(status: 301, headers: {"Location" => canonical})
+      requests = WebMock.stub(:get, canonical)
+        .to_return(body: "<sitemapindex><sitemap><loc>#{canonical}#index</loc></sitemap></sitemapindex>")
+
+      Deadfinder.run_sitemap(sitemap, default_test_options)
+
+      requests.calls.should eq 1
+      Deadfinder.dead_targets.should be_empty
     end
 
     it "does not scan child sitemap files as page targets (sitemap index)" do
@@ -690,6 +784,255 @@ describe Deadfinder do
 
       Deadfinder.output["http://legacy.test/page1"]?.should_not be_nil
       Deadfinder.output["http://legacy.test/page1"].should contain "http://legacy.test/dead"
+    end
+
+    it "keeps a raw & in <loc> instead of the URL libxml2 recovers" do
+      # Not well-formed: the first <loc> has an unescaped ampersand, which
+      # libxml2 recovers as `/search?q=ok=2`, and every `&amp;` after it as
+      # nothing. The other entries pin down what the repair must keep: an
+      # escaped ampersand, hex and decimal character references, and a CDATA
+      # section, where `&` is literal. (No XML declaration: the heredoc indents
+      # it, which is an error of its own.)
+      sitemap_xml = <<-XML
+        <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+          <url><loc>http://sm-amp.test/search?q=ok&page=2</loc></url>
+          <url><loc>http://sm-amp.test/search?q=ok&amp;page=3</loc></url>
+          <url><loc>http://sm-amp.test/search?q=ok&#x26;page=4</loc></url>
+          <url><loc><![CDATA[http://sm-amp.test/search?q=ok&page=5]]></loc></url>
+          <url><loc>http://sm-amp.test/search?q=ok&#38;page=6</loc></url>
+        </urlset>
+      XML
+
+      pages = (2..6).map { |n| "http://sm-amp.test/search?q=ok&page=#{n}" }
+      WebMock.stub(:get, "http://sm-amp.test/sitemap.xml").to_return(body: sitemap_xml)
+      pages.each do |page|
+        WebMock.stub(:get, page).to_return(body: %(<html><body><a href="http://sm-amp.test/dead">d</a></body></html>))
+      end
+      WebMock.stub(:get, "http://sm-amp.test/dead").to_return(status: 404)
+
+      log = IO::Memory.new
+      Deadfinder::Logger.sink = log
+      options = default_test_options
+      options.silent = false
+      Deadfinder.run_sitemap("http://sm-amp.test/sitemap.xml", options)
+
+      Deadfinder.output.keys.sort.should eq pages
+      Deadfinder.dead_targets.should be_empty
+      # Repaired cleanly, so there is nothing left to warn about.
+      log.to_s.should_not contain "not well-formed"
+    end
+
+    it "keeps &amp; in <loc> when the sitemap has an error the repair cannot fix" do
+      # After any well-formedness error (here a mismatched end tag) libxml2
+      # drops every later `&amp;`: `?q=ok&amp;page=2` became `?q=okpage=2`.
+      sitemap = "http://sm-ws.test/sitemap.xml"
+      page = "http://sm-ws.test/search?q=ok&page=2"
+      WebMock.stub(:get, sitemap)
+        .to_return(body: %(<?xml version="1.0"?><urlset><x></y><url><loc>http://sm-ws.test/search?q=ok&amp;page=2</loc></url></urlset>))
+      WebMock.stub(:get, page).to_return(body: %(<html><body><a href="http://sm-ws.test/dead">d</a></body></html>))
+      WebMock.stub(:get, "http://sm-ws.test/dead").to_return(status: 404)
+
+      log = IO::Memory.new
+      Deadfinder::Logger.sink = log
+      options = default_test_options
+      options.silent = false
+      Deadfinder.run_sitemap(sitemap, options)
+
+      Deadfinder.output.keys.should eq [page]
+      Deadfinder.dead_targets.should be_empty
+      log.to_s.should contain "Sitemap #{sitemap} is not well-formed XML"
+    end
+
+    it "says so when a sitemap is not well-formed, and still scans what was recovered" do
+      # Cut off mid-<loc>, as by an interrupted upload or a generator that died.
+      sitemap = "http://sm-trunc.test/sitemap.xml"
+      WebMock.stub(:get, sitemap)
+        .to_return(body: %(<urlset><url><loc>http://sm-trunc.test/page1</loc></url><url><loc>http://sm-trunc.test/pag))
+      WebMock.stub(:get, "http://sm-trunc.test/page1")
+        .to_return(body: %(<html><body><a href="http://sm-trunc.test/dead">d</a></body></html>))
+      WebMock.stub(:get, "http://sm-trunc.test/pag").to_return(status: 404)
+      WebMock.stub(:get, "http://sm-trunc.test/dead").to_return(status: 404)
+
+      log = IO::Memory.new
+      Deadfinder::Logger.sink = log
+      options = default_test_options
+      options.silent = false
+      Deadfinder.run_sitemap(sitemap, options)
+
+      log.to_s.scan("Sitemap #{sitemap} is not well-formed XML").size.should eq 1
+      Deadfinder.output["http://sm-trunc.test/page1"].should contain "http://sm-trunc.test/dead"
+      Deadfinder.dead_targets.has_key?(sitemap).should be_false
+    end
+
+    it "records a 200 that is not a sitemap as a dead target" do
+      # A soft 404 page, a page that happens to parse cleanly as XML, and an
+      # empty body: each used to yield zero URLs and a clean exit.
+      bodies = {
+        "html"  => %(<!doctype html><html><head><title>Not found</title></head><body><br><a href="/x">x</a></body></html>),
+        "xhtml" => %(<html><body><p>Not found</p></body></html>),
+        "empty" => "",
+      }
+      bodies.each do |name, body|
+        sitemap = "http://sm-not-#{name}.test/sitemap.xml"
+        WebMock.stub(:get, sitemap).to_return(body: body)
+
+        Deadfinder.run_sitemap(sitemap, default_test_options)
+
+        Deadfinder.dead_targets[sitemap]?.should eq "error"
+      end
+      Deadfinder.output.should be_empty
+    end
+
+    it "validates text beyond the limit without leaking partial targets" do
+      root = "https://text.test"
+      WebMock.stub(:get, root).to_return(body: "#{root}/one\n#{root}/two\ninvalid\n")
+      options = default_test_options
+      options.limit = 1
+      Deadfinder.run_sitemap(root, options)
+      Deadfinder.dead_targets.should eq({root => "error"})
+    end
+
+    it "counts only distinct new pages across plain sitemap children" do
+      root = "https://batch.test"
+      WebMock.stub(:get, root).to_return(body: %(<sitemapindex><sitemap><loc>/first</loc></sitemap><sitemap><loc>/second</loc></sitemap></sitemapindex>))
+      WebMock.stub(:get, root + "/first").to_return(body: "#{root}/one\n#{root}/one\n")
+      WebMock.stub(:get, root + "/second").to_return(body: "#{root}/one\n HTTPS://batch.test/two \n#{root}/three\n")
+      %w(one two three).each { |path| WebMock.stub(:get, "#{root}/#{path}").to_return(status: 404) }
+      options = default_test_options
+      options.limit = 2
+      Deadfinder.run_sitemap(root, options)
+      Deadfinder.dead_targets.keys.should eq [root + "/one", root + "/two"]
+    end
+
+    it "scans a plain-text sitemap, one URL per line" do
+      sitemap = "http://sm-text.test/sitemap.txt"
+      WebMock.stub(:get, sitemap)
+        .to_return(body: "\uFEFFhttp://sm-text.test/page1\r\n\nhttps://sm-text.test/page2\n")
+      WebMock.stub(:get, "http://sm-text.test/page1")
+        .to_return(body: %(<html><body><a href="http://sm-text.test/dead">d</a></body></html>))
+      WebMock.stub(:get, "https://sm-text.test/page2").to_return(body: "<html></html>")
+      WebMock.stub(:get, "http://sm-text.test/dead").to_return(status: 404)
+
+      Deadfinder.run_sitemap(sitemap, default_test_options)
+
+      Deadfinder.dead_targets.should be_empty
+      Deadfinder.output["http://sm-text.test/page1"].should eq ["http://sm-text.test/dead"]
+    end
+
+    it "does not call a sitemap malformed for whitespace before the XML declaration" do
+      sitemap = "http://sm-lead.test/sitemap.xml"
+      WebMock.stub(:get, sitemap)
+        .to_return(body: %(\n  <?xml version="1.0"?><urlset><url><loc>http://sm-lead.test/a?x=1&amp;y=2</loc></url></urlset>))
+      WebMock.stub(:get, "http://sm-lead.test/a?x=1&y=2").to_return(body: "<html></html>")
+
+      log = IO::Memory.new
+      Deadfinder::Logger.sink = log
+      options = default_test_options
+      options.silent = false
+      Deadfinder.run_sitemap(sitemap, options)
+
+      log.to_s.should_not contain "not well-formed"
+      log.to_s.should contain "Found 1 URLs"
+      Deadfinder.dead_targets.should be_empty
+    end
+
+    it "treats an empty <urlset/> as a clean result, not a dead sitemap" do
+      WebMock.stub(:get, "http://sm-empty.test/sitemap.xml")
+        .to_return(body: %(<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"/>))
+
+      Deadfinder.run_sitemap("http://sm-empty.test/sitemap.xml", default_test_options)
+
+      Deadfinder.dead_targets.should be_empty
+      Deadfinder.output.should be_empty
+    end
+
+    it "does not call a sitemap with a relative xmlns URI malformed" do
+      # Well-formed, but libxml2 reports the namespace warning as an error.
+      WebMock.stub(:get, "http://sm-relns.test/sitemap.xml")
+        .to_return(body: %(<urlset xmlns="sitemaps.org/0.9"><url><loc>http://sm-relns.test/page1</loc></url></urlset>))
+      WebMock.stub(:get, "http://sm-relns.test/page1")
+        .to_return(body: %(<html><body><a href="http://sm-relns.test/dead">d</a></body></html>))
+      WebMock.stub(:get, "http://sm-relns.test/dead").to_return(status: 404)
+
+      log = IO::Memory.new
+      Deadfinder::Logger.sink = log
+      options = default_test_options
+      options.silent = false
+      Deadfinder.run_sitemap("http://sm-relns.test/sitemap.xml", options)
+
+      log.to_s.should_not contain "not well-formed"
+      Deadfinder.output["http://sm-relns.test/page1"].should contain "http://sm-relns.test/dead"
+    end
+
+    it "does not scan <image:loc> entries when a urlset only repeats known pages" do
+      # b.xml adds no new page, which used to look like "matched neither a
+      # urlset nor an index" and sent it through the top-level <loc> fallback.
+      index_xml = <<-XML
+        <sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+          <sitemap><loc>http://sm-dupe.test/a.xml</loc></sitemap>
+          <sitemap><loc>http://sm-dupe.test/b.xml</loc></sitemap>
+        </sitemapindex>
+      XML
+      a_xml = %(<urlset><url><loc>http://sm-dupe.test/page1</loc></url></urlset>)
+      b_xml = <<-XML
+        <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">
+          <url>
+            <loc>http://sm-dupe.test/page1</loc>
+            <image:image><image:loc>http://sm-dupe.test/photo.png</image:loc></image:image>
+          </url>
+        </urlset>
+      XML
+
+      WebMock.stub(:get, "http://sm-dupe.test/index.xml").to_return(body: index_xml)
+      WebMock.stub(:get, "http://sm-dupe.test/a.xml").to_return(body: a_xml)
+      WebMock.stub(:get, "http://sm-dupe.test/b.xml").to_return(body: b_xml)
+      WebMock.stub(:get, "http://sm-dupe.test/page1").to_return(body: "<html></html>")
+      image_fetches = 0
+      WebMock.stub(:get, "http://sm-dupe.test/photo.png").to_return do
+        image_fetches += 1
+        HTTP::Client::Response.new(200, "")
+      end
+
+      Deadfinder.run_sitemap("http://sm-dupe.test/index.xml", default_test_options)
+
+      image_fetches.should eq 0
+      Deadfinder.dead_targets.should be_empty
+    end
+
+    it "ignores extension locations both inside and outside a URL entry" do
+      site = "http://sm-extensions.test"
+      image_ns = "http://www.google.com/schemas/sitemap-image/1.1"
+      WebMock.stub(:get, "#{site}/sitemap.xml").to_return(body: <<-XML)
+        <urlset xmlns:image="#{image_ns}">
+          <url><image:loc>#{site}/direct.png</image:loc></url>
+          <image:image><image:loc>#{site}/nested.png</image:loc></image:image>
+        </urlset>
+        XML
+      images = 0
+      WebMock.stub(:get, /^http:\/\/sm-extensions\.test\/.*\.png$/).to_return do
+        images += 1
+        HTTP::Client::Response.new(200, "")
+      end
+
+      Deadfinder.run_sitemap("#{site}/sitemap.xml", default_test_options)
+
+      images.should eq 0
+      Deadfinder.dead_targets.should be_empty
+    end
+
+    it "still accepts <loc> entries that have no <url> wrapper" do
+      # Neither a urlset nor an index by its root, but it lists pages, so it is
+      # scanned rather than written off as "not a sitemap".
+      WebMock.stub(:get, "http://sm-bare.test/sitemap.xml")
+        .to_return(body: %(<pages><loc>http://sm-bare.test/page1</loc></pages>))
+      WebMock.stub(:get, "http://sm-bare.test/page1")
+        .to_return(body: %(<html><body><a href="http://sm-bare.test/dead">d</a></body></html>))
+      WebMock.stub(:get, "http://sm-bare.test/dead").to_return(status: 404)
+
+      Deadfinder.run_sitemap("http://sm-bare.test/sitemap.xml", default_test_options)
+
+      Deadfinder.output["http://sm-bare.test/page1"].should contain "http://sm-bare.test/dead"
+      Deadfinder.dead_targets.should be_empty
     end
   end
 
@@ -878,6 +1221,33 @@ describe Deadfinder do
       end
     end
 
+    context "when a URL is not valid UTF-8" do
+      # A Latin-1 `é`, as it arrives from a URL list or a redirect `Location`.
+      {"json", "yaml", "toml", "csv", "sarif"}.each do |format|
+        it "still writes a #{format} report, and writes it as valid UTF-8" do
+          tempfile = File.tempfile("deadfinder_invalid_utf8", ".#{format}")
+          begin
+            options = default_test_options
+            options.output = tempfile.path
+            options.output_format = format
+            options.coverage = true
+
+            Deadfinder.output["http://example.com/caf\xE9"] = ["http://example.com/caf\xE9/dead"]
+            Deadfinder.coverage_data["http://example.com/caf\xE9"] = Deadfinder::TargetCoverage.new(total: 1, dead: 1)
+            Deadfinder.dead_targets["http://example.com/gone\xE9"] = "404"
+            Deadfinder.gen_output(options)
+
+            content = File.read(tempfile.path)
+            content.valid_encoding?.should be_true
+            content.should contain "http://example.com/caf\uFFFD/dead"
+            content.should contain "http://example.com/gone\uFFFD"
+          ensure
+            tempfile.delete
+          end
+        end
+      end
+    end
+
     context "when output is empty" do
       it "does nothing if output file is not specified" do
         options = default_test_options
@@ -899,6 +1269,15 @@ describe Deadfinder do
         # Should not raise; the bad path is reported and the run finishes.
         Deadfinder.gen_output(options)
         File.exists?(options.output).should be_false
+      end
+
+      it "records the failed write as an I/O failure" do
+        options = default_test_options
+        options.output = File.join(Dir.tempdir, "deadfinder_no_such_dir_#{Time.utc.to_unix_ns}", "out.json")
+
+        Deadfinder.gen_output(options)
+
+        Deadfinder.io_failed?.should be_true
       end
     end
   end
